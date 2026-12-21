@@ -5,6 +5,7 @@ const { existsSync } = require('node:fs');
 const { getConfig } = require('../../utils/configManager');
 const { resolvePlaylistFile, sanitizeBackticks } = require('../../utils/validation');
 const { checkVoiceProximity } = require('../../utils/permissions');
+const { attachSafeVoiceListeners } = require('../../utils/voice');
 const { GuildQueue } = require('../../structures/GuildQueue');
 const { captureException } = require('../../utils/sentry');
 
@@ -122,13 +123,15 @@ async function startMusicPlayback(
 	const guildId = guild.id;
 	const client = interaction.client;
 
-	// Preserve existing connection when staying in the same channel to avoid disconnect/rejoin race
+	// Always preserve the VoiceConnection across handoff so GuildQueue can reuse or move it without a disconnect/rejoin race
 	const existingQueue =
 		client.musicQueues?.get(guildId) || client.musicQueue?.get(guildId);
 	if (existingQueue) {
 		if (typeof existingQueue.destroy === 'function') {
-			const sameChannel = existingQueue.voiceChannel?.id === channel.id;
-			existingQueue.destroy({ destroyConnection: !sameChannel });
+			if (existingQueue.connection) {
+				attachSafeVoiceListeners(existingQueue.connection, guildId);
+			}
+			existingQueue.destroy({ destroyConnection: false });
 		}
 		else if (existingQueue.player) {
 			existingQueue.player.removeAllListeners();

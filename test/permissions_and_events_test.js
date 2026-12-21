@@ -1,10 +1,42 @@
-const { describe, test, expect } = require('bun:test');
+const { describe, test, expect, beforeAll, afterAll, beforeEach } = require('bun:test');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { Collection, TeamMemberMembershipState, TeamMemberRole, MessageFlags } = require('discord.js');
 const { checkBotOwner, checkVoiceProximity } = require('../utils/permissions');
+const { saveConfig, _resetCacheForTesting } = require('../utils/configManager');
 const interactionCreate = require('../events/interactionCreate');
 const voiceStateUpdate = require('../events/voiceStateUpdate');
 
 describe('Permissions & Event Handlers Verification', () => {
+	let tempDir;
+	let originalEnvPath;
+
+	beforeAll(() => {
+		originalEnvPath = process.env.GUILD_SETTINGS_PATH;
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'comfibeats-events-test-'));
+		process.env.GUILD_SETTINGS_PATH = path.join(tempDir, 'guild_settings.json');
+		_resetCacheForTesting();
+	});
+
+	afterAll(() => {
+		if (originalEnvPath === undefined) {
+			delete process.env.GUILD_SETTINGS_PATH;
+		}
+		else {
+			process.env.GUILD_SETTINGS_PATH = originalEnvPath;
+		}
+		_resetCacheForTesting();
+		if (tempDir && fs.existsSync(tempDir)) {
+			fs.rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	beforeEach(async () => {
+		_resetCacheForTesting();
+		await saveConfig({});
+	});
+
 	describe('checkBotOwner()', () => {
 		test('allows direct User application owner and rejects others', async () => {
 			const ownerInteraction = {
@@ -128,7 +160,7 @@ describe('Permissions & Event Handlers Verification', () => {
 	});
 
 	describe('events/voiceStateUpdate.js', () => {
-		test('ignores voice state updates in unrelated channels and manages emptyChannelTimer on bot channel', async () => {
+		test('ignores voice state updates in unrelated channels and manages emptyChannelTimer when autoVC is off', async () => {
 			let startCalls = 0;
 			let clearCalls = 0;
 			const queue = {
@@ -169,6 +201,50 @@ describe('Permissions & Event Handlers Verification', () => {
 			botChannel.members.set('user_1', { user: { bot: false } });
 			await voiceStateUpdate.execute(makeState(null), makeState('bot_vc'));
 			expect(clearCalls).toBe(1);
+		});
+
+		test('does NOT start emptyChannelTimer when autoVC (24/7 mode) is enabled even if VC is empty', async () => {
+			await saveConfig({
+				g_247: {
+					settings: { autoVC: true, autoPlay: true, vcId: 'bot_vc' },
+				},
+			});
+
+			let startCalls = 0;
+			let clearCalls = 0;
+			const queue = {
+				startEmptyChannelTimer() {
+					startCalls++;
+				},
+				clearEmptyChannelTimer() {
+					clearCalls++;
+				},
+			};
+			const musicQueues = new Map([['g_247', queue]]);
+			const botChannel = {
+				id: 'bot_vc',
+				members: new Collection(),
+			};
+			const makeState = (id, channelId) => ({
+				id,
+				channelId,
+				guild: {
+					id: 'g_247',
+					name: '24/7 Guild',
+					members: { me: { voice: { channel: botChannel } } },
+				},
+				client: { user: { id: 'bot_1' }, musicQueues, musicQueue: musicQueues },
+			});
+
+			// Bot itself joins empty VC on startup
+			await voiceStateUpdate.execute(makeState('bot_1', null), makeState('bot_1', 'bot_vc'));
+			expect(startCalls).toBe(0);
+			expect(clearCalls).toBe(1);
+
+			// Last human leaves VC -> bot must stay connected & keep playing
+			await voiceStateUpdate.execute(makeState('user_1', 'bot_vc'), makeState('user_1', null));
+			expect(startCalls).toBe(0);
+			expect(clearCalls).toBe(2);
 		});
 	});
 });

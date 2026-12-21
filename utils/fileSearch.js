@@ -150,9 +150,42 @@ async function searchRecursiveAsync(realAudioDir, dir, targetName) {
 	return null;
 }
 
+/**
+ * Recursively collects relative paths of all supported audio files inside audioDir (ignoring symlinks).
+ */
+async function scanAudioFilesAsync(baseDir = getAudioDir()) {
+	const resolvedBase = path.resolve(baseDir);
+	const files = [];
+
+	async function walk(dir) {
+		let entries;
+		try {
+			entries = await fsp.readdir(dir, { withFileTypes: true });
+		}
+		catch {
+			return;
+		}
+
+		for (const entry of entries) {
+			if (entry.isSymbolicLink()) continue;
+			const fullPath = path.join(dir, entry.name);
+			if (entry.isDirectory()) {
+				await walk(fullPath);
+			}
+			else if (entry.isFile() && isSupportedAudioFile(entry.name)) {
+				files.push(path.relative(resolvedBase, fullPath));
+			}
+		}
+	}
+
+	await walk(resolvedBase);
+	return files;
+}
+
 module.exports = {
 	getAudioDir,
 	findAudioFile,
 	findAudioFileAsync,
+	scanAudioFilesAsync,
 	isPathInside,
 };

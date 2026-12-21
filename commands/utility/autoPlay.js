@@ -6,9 +6,8 @@ const { startMusicPlayback } = require('../music/playlist.js');
 const { getConfig } = require('../../utils/configManager');
 const { captureException } = require('../../utils/sentry');
 const { checkModPermission } = require('../../utils/permissions');
-const { getAudioDir } = require('../../utils/fileSearch');
+const { scanAudioFilesAsync } = require('../../utils/fileSearch');
 const {
-	SUPPORTED_AUDIO_EXTENSIONS,
 	resolvePlaylistFile,
 	validateVoiceChannel,
 	sanitizeBackticks,
@@ -73,35 +72,13 @@ module.exports = {
 
 		// 2. Fallback: recursive deep scan on audio/
 		if (playlist.length === 0) {
-			const audioDir = getAudioDir();
-			if (existsSync(audioDir)) {
-				try {
-					const scanRecursive = async (dir) => {
-						const entries = await fs.readdir(dir, { withFileTypes: true });
-						const files = [];
-						for (const entry of entries) {
-							if (entry.isSymbolicLink()) continue;
-							const fullPath = path.join(dir, entry.name);
-							if (entry.isDirectory()) {
-								files.push(...(await scanRecursive(fullPath)));
-							}
-							else if (entry.isFile()) {
-								const ext = path.extname(entry.name).toLowerCase();
-								if (SUPPORTED_AUDIO_EXTENSIONS.includes(ext)) {
-									files.push(path.relative(audioDir, fullPath));
-								}
-							}
-						}
-						return files;
-					};
-
-					playlist = await scanRecursive(audioDir);
-					playlistName = 'All Tracks (Deep Scan)';
-				}
-				catch (err) {
-					captureException(err);
-					console.error('[autoPlay.js] Error deep scanning audio directory:', err);
-				}
+			try {
+				playlist = await scanAudioFilesAsync();
+				playlistName = 'All Tracks (Deep Scan)';
+			}
+			catch (err) {
+				captureException(err);
+				console.error('[autoPlay.js] Error deep scanning audio directory:', err);
 			}
 		}
 

@@ -1,5 +1,6 @@
 const { Events } = require('discord.js');
 const { getVoiceConnection, VoiceConnectionStatus } = require('@discordjs/voice');
+const { getConfig } = require('../utils/configManager');
 const { captureException } = require('../utils/sentry');
 
 module.exports = {
@@ -84,15 +85,32 @@ module.exports = {
 					newState.channelId === botVoiceChannel.id;
 				if (!involvesBotChannel) return;
 
-				const humanMembers = botVoiceChannel.members.filter(
-					(member) => !member.user.bot,
-				);
-
 				const queue =
 					client.musicQueues?.get(guildId) ||
 					client.musicQueue?.get(guildId);
 
 				if (!queue) return;
+
+				// 24/7 autoVC guilds should stay connected and keep playing even when the VC is empty
+				let autoVCEnabled = false;
+				try {
+					const config = await getConfig();
+					autoVCEnabled = Boolean(config[guildId]?.settings?.autoVC);
+				}
+				catch (configErr) {
+					console.error('[VoiceStateUpdate] Error reading config for autoVC:', configErr);
+				}
+
+				if (autoVCEnabled) {
+					if (typeof queue.clearEmptyChannelTimer === 'function') {
+						queue.clearEmptyChannelTimer();
+					}
+					return;
+				}
+
+				const humanMembers = botVoiceChannel.members.filter(
+					(member) => !member.user.bot,
+				);
 
 				if (humanMembers.size === 0) {
 					if (typeof queue.startEmptyChannelTimer === 'function') {

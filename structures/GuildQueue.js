@@ -28,6 +28,7 @@ class GuildQueue {
 		this.reconnectTimer = null;
 		this.reconnectTimerResolve = null;
 		this.isReconnecting = false;
+		this.readyTimeoutMs = 15000;
 
 		this.player = createAudioPlayer();
 
@@ -245,6 +246,19 @@ class GuildQueue {
 			if (this.isDestroyed) return false;
 
 			if (filePath) {
+				if (this.connection && this.connection.state?.status !== VoiceConnectionStatus.Ready) {
+					try {
+						await entersState(this.connection, VoiceConnectionStatus.Ready, this.readyTimeoutMs);
+					}
+					catch (readyErr) {
+						if (this.isDestroyed) return false;
+						captureException(readyErr);
+						console.error(`[GuildQueue ${this.guild.id}] Voice connection did not become Ready within ${this.readyTimeoutMs}ms:`, readyErr.message);
+						return false;
+					}
+				}
+				if (this.isDestroyed) return false;
+
 				try {
 					this.hasPlayedCurrentTrack = false;
 					const resource = createAudioResource(filePath);

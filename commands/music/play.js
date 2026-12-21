@@ -5,6 +5,7 @@ const { captureException } = require('../../utils/sentry');
 const { getAudioDir, findAudioFileAsync } = require('../../utils/fileSearch');
 const { sanitizeBackticks } = require('../../utils/validation');
 const { checkVoiceProximity } = require('../../utils/permissions');
+const { attachSafeVoiceListeners } = require('../../utils/voice');
 const { GuildQueue } = require('../../structures/GuildQueue');
 
 module.exports = {
@@ -50,14 +51,16 @@ module.exports = {
 		try {
 			const guildId = interaction.guild.id;
 
-			// Preserve existing voice connection when switching tracks in the same channel to avoid disconnect/rejoin race
+			// Always preserve the VoiceConnection across handoff so GuildQueue can reuse or move it without a disconnect/rejoin race
 			const existingQueue =
 				interaction.client.musicQueues?.get(guildId) ||
 				interaction.client.musicQueue?.get(guildId);
 			if (existingQueue) {
 				if (typeof existingQueue.destroy === 'function') {
-					const sameChannel = existingQueue.voiceChannel?.id === proximity.channel.id;
-					existingQueue.destroy({ destroyConnection: !sameChannel });
+					if (existingQueue.connection) {
+						attachSafeVoiceListeners(existingQueue.connection, guildId);
+					}
+					existingQueue.destroy({ destroyConnection: false });
 				}
 				else if (existingQueue.player) {
 					existingQueue.player.removeAllListeners();
