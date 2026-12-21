@@ -1,6 +1,6 @@
 const { Events } = require('discord.js');
-const { getVoiceConnection } = require('@discordjs/voice');
-const Sentry = require('@sentry/bun');
+const { getVoiceConnection, VoiceConnectionStatus } = require('@discordjs/voice');
+const { captureException } = require('../utils/sentry');
 
 module.exports = {
 	name: Events.GuildDelete,
@@ -22,7 +22,8 @@ module.exports = {
 					}
 					if (
 						queue.connection &&
-						typeof queue.connection.destroy === 'function'
+						typeof queue.connection.destroy === 'function' &&
+						queue.connection.state?.status !== VoiceConnectionStatus.Destroyed
 					) {
 						try {
 							queue.connection.destroy();
@@ -37,7 +38,7 @@ module.exports = {
 			}
 
 			const connection = getVoiceConnection(guild.id);
-			if (connection) {
+			if (connection && connection.state?.status !== VoiceConnectionStatus.Destroyed) {
 				try {
 					connection.destroy();
 				}
@@ -48,9 +49,7 @@ module.exports = {
 		}
 		catch (error) {
 			console.error(`[GuildDelete Error] Failed cleanup for guild ${guild.id}:`, error);
-			if (process.env.SENTRY_DSN) {
-				Sentry.captureException(error);
-			}
+			captureException(error);
 		}
 	},
 };

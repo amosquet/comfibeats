@@ -1,6 +1,6 @@
 const { Events } = require('discord.js');
-const { getVoiceConnection } = require('@discordjs/voice');
-const Sentry = require('@sentry/bun');
+const { getVoiceConnection, VoiceConnectionStatus } = require('@discordjs/voice');
+const { captureException } = require('../utils/sentry');
 
 module.exports = {
 	name: Events.VoiceStateUpdate,
@@ -14,7 +14,6 @@ module.exports = {
 
 			// 1. Bot's own voice state changed
 			if (oldState.id === botId) {
-				// Bot disconnected or was kicked from voice channel
 				if (oldState.channelId && !newState.channelId) {
 					console.log(
 						`[VoiceStateUpdate] Bot disconnected from VC in guild ${oldState.guild.name} (${guildId}). Cleaning up queue.`,
@@ -32,7 +31,8 @@ module.exports = {
 							}
 							if (
 								queue.connection &&
-								typeof queue.connection.destroy === 'function'
+								typeof queue.connection.destroy === 'function' &&
+								queue.connection.state?.status !== VoiceConnectionStatus.Destroyed
 							) {
 								try {
 									queue.connection.destroy();
@@ -46,7 +46,7 @@ module.exports = {
 						}
 					}
 					const connection = getVoiceConnection(guildId);
-					if (connection) {
+					if (connection && connection.state?.status !== VoiceConnectionStatus.Destroyed) {
 						try {
 							connection.destroy();
 						}
@@ -57,7 +57,6 @@ module.exports = {
 					return;
 				}
 
-				// Bot was moved to a different voice channel
 				if (
 					oldState.channelId &&
 					newState.channelId &&
@@ -75,12 +74,16 @@ module.exports = {
 				}
 			}
 
-			// 2. Member voice state changed: check if bot is left alone in voice channel
+			// 2. Check empty-channel state only when the change involves the bot's current channel
 			const botMember = newState.guild.members.me || oldState.guild.members.me;
 			const botVoiceChannel = botMember?.voice?.channel;
 
 			if (botVoiceChannel) {
-				// Count non-bot human members currently in the bot's channel
+				const involvesBotChannel =
+					oldState.channelId === botVoiceChannel.id ||
+					newState.channelId === botVoiceChannel.id;
+				if (!involvesBotChannel) return;
+
 				const humanMembers = botVoiceChannel.members.filter(
 					(member) => !member.user.bot,
 				);
@@ -89,23 +92,24 @@ module.exports = {
 					client.musicQueues?.get(guildId) ||
 					client.musicQueue?.get(guildId);
 
+				if (!queue) return;
+
 				if (humanMembers.size === 0) {
-					// Channel is empty of human listeners -> start idle timeout
-					if (queue && typeof queue.startIdleTimer === 'function') {
+					if (typeof queue.startEmptyChannelTimer === 'function') {
+						queue.startEmptyChannelTimer();
+					}
+					else if (typeof queue.startIdleTimer === 'function') {
 						queue.startIdleTimer();
 					}
 				}
-				else if (queue && typeof queue.clearIdleTimer === 'function') {
-					// Human listeners are present -> cancel idle timer
-					queue.clearIdleTimer();
+				else if (typeof queue.clearEmptyChannelTimer === 'function') {
+					queue.clearEmptyChannelTimer();
 				}
 			}
 		}
 		catch (error) {
 			console.error('[VoiceStateUpdate Error]:', error);
-			if (process.env.SENTRY_DSN) {
-				Sentry.captureException(error);
-			}
+			captureException(error);
 		}
 	},
 };

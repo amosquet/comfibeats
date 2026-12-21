@@ -1,54 +1,88 @@
 const { describe, test, expect, beforeAll, afterAll } = require('bun:test');
 const path = require('node:path');
 const fs = require('node:fs');
-const { findAudioFile, isPathInside } = require('../utils/fileSearch');
+const os = require('node:os');
+const { findAudioFile, findAudioFileAsync, isPathInside } = require('../utils/fileSearch');
+const {
+	SUPPORTED_AUDIO_EXTENSIONS,
+	resolvePlaylistFile,
+	validateNewPlaylistName,
+	validateAudioFolder,
+	validateUploadAttachment,
+	validateDiscordCdnUrl,
+	isValidAudioBuffer,
+	sanitizeBackticks,
+} = require('../utils/validation');
 
 describe('Security Verification: Path Traversal & Sandboxing', () => {
-	const audioDir = path.resolve(__dirname, '../audio');
-	const playlistsDir = path.resolve(__dirname, '../playlists');
-	const testSubdir = path.resolve(audioDir, '_sec_test_sub');
-	const testAudioFile = path.resolve(testSubdir, 'sec_sample.mp3');
+	let tempRoot;
+	let audioDir;
+	let playlistsDir;
+	let testSubdir;
+	let testAudioFile;
+	let outsideSecret;
+	let symlinkEscape;
+	let originalAudioDir;
 
 	beforeAll(() => {
-		if (!fs.existsSync(testSubdir)) {
-			fs.mkdirSync(testSubdir, { recursive: true });
-		}
-		fs.writeFileSync(testAudioFile, 'dummy audio data');
+		originalAudioDir = process.env.AUDIO_DIR;
+		tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'comfibeats-sec-test-'));
+		audioDir = path.join(tempRoot, 'audio');
+		playlistsDir = path.join(tempRoot, 'playlists');
+		testSubdir = path.join(audioDir, '_sec_test_sub');
+		testAudioFile = path.join(testSubdir, 'sec_sample.mp3');
+		outsideSecret = path.join(tempRoot, 'secret.mp3');
+		symlinkEscape = path.join(audioDir, 'escape.mp3');
+
+		fs.mkdirSync(testSubdir, { recursive: true });
+		fs.mkdirSync(playlistsDir, { recursive: true });
+		fs.writeFileSync(testAudioFile, 'ID3dummy audio data');
+		fs.writeFileSync(outsideSecret, 'ID3secret data');
+		fs.symlinkSync(outsideSecret, symlinkEscape);
+		process.env.AUDIO_DIR = audioDir;
 	});
 
 	afterAll(() => {
-		if (fs.existsSync(testAudioFile)) {
-			fs.unlinkSync(testAudioFile);
+		if (originalAudioDir === undefined) {
+			delete process.env.AUDIO_DIR;
 		}
-		if (fs.existsSync(testSubdir)) {
-			fs.rmdirSync(testSubdir);
+		else {
+			process.env.AUDIO_DIR = originalAudioDir;
+		}
+		if (tempRoot && fs.existsSync(tempRoot)) {
+			fs.rmSync(tempRoot, { recursive: true, force: true });
 		}
 	});
 
-	describe('SEC-CRIT-01: utils/fileSearch.js path traversal protection', () => {
+	describe('SEC-CRIT-01: utils/fileSearch.js path traversal & symlink protection', () => {
 		test('isPathInside correctly detects paths inside and outside directory', () => {
 			const base = path.resolve('/var/data/audio');
 			expect(isPathInside(base, path.resolve('/var/data/audio/track.mp3'))).toBe(true);
 			expect(isPathInside(base, path.resolve('/var/data/audio/sub/track.mp3'))).toBe(true);
+			expect(isPathInside(base, path.resolve('/var/data/audio/..track.mp3'))).toBe(true);
 			expect(isPathInside(base, path.resolve('/var/data/secret.txt'))).toBe(false);
 			expect(isPathInside(base, path.resolve('/etc/passwd'))).toBe(false);
 			expect(isPathInside(base, path.resolve('/var/data/audio/../secret.txt'))).toBe(false);
 		});
 
-		test('findAudioFile blocks directory traversal sequences', () => {
+		test('findAudioFile blocks directory traversal sequences outright', () => {
 			expect(findAudioFile('../../guild_settings.json')).toBeNull();
 			expect(findAudioFile('../../../etc/passwd')).toBeNull();
-			expect(findAudioFile('../../../../etc/shadow')).toBeNull();
-			expect(findAudioFile('../../package.json')).toBeNull();
-			expect(findAudioFile('../../AUDIT_REPORT.md')).toBeNull();
-			expect(findAudioFile('../audio/../../package.json')).toBeNull();
-			expect(findAudioFile('_sec_test_sub/../../package.json')).toBeNull();
+			expect(findAudioFile('../../../sec_sample.mp3')).toBeNull();
+			expect(findAudioFile('_sec_test_sub/../../secret.mp3')).toBeNull();
+			expect(findAudioFile('backtick` @everyone/sec_sample.mp3')).not.toBeNull();
+			expect(sanitizeBackticks('backtick` @everyone\nline2')).toBe('backtick\' @everyone line2');
 		});
 
 		test('findAudioFile blocks absolute paths pointing outside audio directory', () => {
 			expect(findAudioFile('/etc/passwd')).toBeNull();
-			expect(findAudioFile('/etc/shadow')).toBeNull();
-			expect(findAudioFile(path.resolve(__dirname, '../package.json'))).toBeNull();
+			expect(findAudioFile(outsideSecret)).toBeNull();
+			expect(findAudioFile(testAudioFile)).toBeNull();
+		});
+
+		test('findAudioFile and findAudioFileAsync block symlink escapes', async () => {
+			expect(findAudioFile('escape.mp3')).toBeNull();
+			expect(await findAudioFileAsync('escape.mp3')).toBeNull();
 		});
 
 		test('findAudioFile safely handles invalid or empty inputs', () => {
@@ -57,156 +91,115 @@ describe('Security Verification: Path Traversal & Sandboxing', () => {
 			expect(findAudioFile(undefined)).toBeNull();
 			expect(findAudioFile(12345)).toBeNull();
 			expect(findAudioFile({})).toBeNull();
-			expect(findAudioFile([])).toBeNull();
+			expect(findAudioFile('track.mp3\0.wav')).toBeNull();
 		});
 
-		test('findAudioFile finds valid audio files inside subdirectories', () => {
-			const foundByRel = findAudioFile('_sec_test_sub/sec_sample.mp3');
-			expect(foundByRel).toBe(testAudioFile);
-
-			const foundByBase = findAudioFile('sec_sample.mp3');
-			expect(foundByBase).toBe(testAudioFile);
+		test('findAudioFile and findAudioFileAsync find valid audio files inside subdirectories', async () => {
+			const realTestAudioFile = fs.realpathSync(testAudioFile);
+			expect(findAudioFile('_sec_test_sub/sec_sample.mp3')).toBe(realTestAudioFile);
+			expect(findAudioFile('sec_sample.mp3')).toBe(realTestAudioFile);
+			expect(await findAudioFileAsync('sec_sample.mp3')).toBe(realTestAudioFile);
 		});
 	});
 
-	describe('SEC-CRIT-02: Playlist name traversal and validation', () => {
-		function sanitizeAndValidatePlaylist(rawName) {
-			const sanitizedName = path.basename(
-				rawName.endsWith('.json') ? rawName : `${rawName}.json`,
-			);
-			const playlistPath = path.resolve(playlistsDir, sanitizedName);
-			const rel = path.relative(playlistsDir, playlistPath);
-
-			if (rel.startsWith('..') || path.isAbsolute(rel)) {
-				return { valid: false, error: 'Traversal detected' };
-			}
-			return { valid: true, path: playlistPath, name: sanitizedName };
-		}
-
+	describe('SEC-CRIT-02: Playlist name traversal and validation (real utils/validation.js)', () => {
 		test('sanitizes playlist names and blocks traversal sequences', () => {
-			const result1 = sanitizeAndValidatePlaylist('../../evil');
+			const result1 = resolvePlaylistFile('../../evil', playlistsDir);
 			expect(result1.valid).toBe(true);
 			expect(result1.name).toBe('evil.json');
 			expect(isPathInside(playlistsDir, result1.path)).toBe(true);
 
-			const result2 = sanitizeAndValidatePlaylist('../../../etc/passwd');
+			const result2 = resolvePlaylistFile('../../../etc/passwd', playlistsDir);
 			expect(result2.valid).toBe(true);
 			expect(result2.name).toBe('passwd.json');
 			expect(isPathInside(playlistsDir, result2.path)).toBe(true);
 
-			const result3 = sanitizeAndValidatePlaylist('my_lofi_list');
+			const result3 = resolvePlaylistFile('my_lofi_list', playlistsDir);
 			expect(result3.valid).toBe(true);
 			expect(result3.name).toBe('my_lofi_list.json');
 			expect(result3.path).toBe(path.resolve(playlistsDir, 'my_lofi_list.json'));
+
+			expect(resolvePlaylistFile('', playlistsDir).valid).toBe(false);
+			expect(resolvePlaylistFile('evil\0name', playlistsDir).valid).toBe(false);
 		});
 	});
 
-	describe('SEC-CRIT-03: generateplaylist folder and playlist name validation', () => {
-		function validateGeneratePlaylistOptions(rawName, rawFolder) {
-			const baseAudioPath = path.resolve(__dirname, '../audio');
-			const basePlaylistPath = path.resolve(__dirname, '../playlists');
-
-			const safePlaylistName = path.basename(rawName).replace(/[^a-zA-Z0-9_-]/g, '');
-			if (!safePlaylistName) {
-				return { valid: false, error: 'Invalid playlist name specified.' };
-			}
-
-			const playlistPath = path.resolve(basePlaylistPath, `${safePlaylistName}.json`);
-			if (!playlistPath.startsWith(basePlaylistPath + path.sep)) {
-				return { valid: false, error: 'Invalid playlist path.' };
-			}
-
-			let audioPath = baseAudioPath;
-			if (rawFolder) {
-				audioPath = path.resolve(baseAudioPath, rawFolder);
-				if (!audioPath.startsWith(baseAudioPath + path.sep) && audioPath !== baseAudioPath) {
-					return { valid: false, error: 'Invalid folder path specified.' };
-				}
-			}
-
-			return { valid: true, playlistPath, audioPath, safePlaylistName };
-		}
-
+	describe('SEC-CRIT-03: generateplaylist validation (real utils/validation.js)', () => {
 		test('rejects malicious or invalid playlist names', () => {
-			expect(validateGeneratePlaylistOptions('../../../', null).valid).toBe(false);
-			expect(validateGeneratePlaylistOptions('$$$###', null).valid).toBe(false);
-			expect(validateGeneratePlaylistOptions('', null).valid).toBe(false);
+			expect(validateNewPlaylistName('../../../', playlistsDir).valid).toBe(false);
+			expect(validateNewPlaylistName('$$$###', playlistsDir).valid).toBe(false);
+			expect(validateNewPlaylistName('', playlistsDir).valid).toBe(false);
 		});
 
-		test('sanitizes valid alphanumeric playlist names', () => {
-			const res = validateGeneratePlaylistOptions('my-playlist_01', null);
-			expect(res.valid).toBe(true);
-			expect(res.safePlaylistName).toBe('my-playlist_01');
+		test('sanitizes valid names and strips trailing .json suffix', () => {
+			const res1 = validateNewPlaylistName('my-playlist_01', playlistsDir);
+			expect(res1.valid).toBe(true);
+			expect(res1.safePlaylistName).toBe('my-playlist_01');
+
+			const res2 = validateNewPlaylistName('chill.json', playlistsDir);
+			expect(res2.valid).toBe(true);
+			expect(res2.safePlaylistName).toBe('chill');
+			expect(res2.name).toBe('chill.json');
 		});
 
 		test('rejects directory traversal in folder option', () => {
-			expect(validateGeneratePlaylistOptions('valid_name', '../../').valid).toBe(false);
-			expect(validateGeneratePlaylistOptions('valid_name', '/etc').valid).toBe(false);
-			expect(validateGeneratePlaylistOptions('valid_name', '../commands').valid).toBe(false);
-			expect(validateGeneratePlaylistOptions('valid_name', 'sub/../../outside').valid).toBe(false);
+			expect(validateAudioFolder('../../', audioDir).valid).toBe(false);
+			expect(validateAudioFolder('/etc', audioDir).valid).toBe(false);
+			expect(validateAudioFolder('../commands', audioDir).valid).toBe(false);
+			expect(validateAudioFolder('sub/../../outside', audioDir).valid).toBe(false);
 		});
 
 		test('accepts valid subfolder inside audio directory', () => {
-			const res = validateGeneratePlaylistOptions('valid_name', 'subfolder');
+			const res = validateAudioFolder('subfolder', audioDir);
 			expect(res.valid).toBe(true);
 			expect(res.audioPath).toBe(path.resolve(audioDir, 'subfolder'));
 		});
 	});
 
-	describe('SEC-CRIT-04: upload filename sanitization & sandboxing', () => {
-		const SUPPORTED_EXTENSIONS = ['.mp3', '.wav', '.flac', '.ogg', '.m4a', '.aac', '.opus'];
-		const MAX_FILE_SIZE = 50 * 1024 * 1024;
-
-		function processAttachment(filename, size, userId) {
-			const ext = path.extname(filename).toLowerCase();
-			if (!SUPPORTED_EXTENSIONS.includes(ext)) {
-				return { valid: false, error: 'Unsupported file type' };
-			}
-			if (size > MAX_FILE_SIZE) {
-				return { valid: false, error: 'File exceeds 50MB limit' };
-			}
-
-			const userDir = path.resolve(audioDir, userId);
-			const baseName = path.basename(filename, ext).replace(/[^a-zA-Z0-9_\-\s]/g, '').trim() || 'upload';
-			const finalFilename = `${baseName}${ext}`;
-			const destPath = path.resolve(userDir, finalFilename);
-
-			if (!destPath.startsWith(userDir + path.sep)) {
-				return { valid: false, error: 'Path traversal detected' };
-			}
-
-			return { valid: true, destPath, finalFilename };
-		}
-
+	describe('SEC-CRIT-04: upload validation (real utils/validation.js)', () => {
 		test('rejects unsupported file extensions', () => {
-			expect(processAttachment('malicious.exe', 1000, 'user123').valid).toBe(false);
-			expect(processAttachment('script.sh', 1000, 'user123').valid).toBe(false);
-			expect(processAttachment('config.json', 1000, 'user123').valid).toBe(false);
-			expect(processAttachment('backdoor.php', 1000, 'user123').valid).toBe(false);
-			expect(processAttachment('index.js', 1000, 'user123').valid).toBe(false);
+			expect(validateUploadAttachment('malicious.exe', 1000, '123456789012345678', audioDir).valid).toBe(false);
+			expect(validateUploadAttachment('script.sh', 1000, '123456789012345678', audioDir).valid).toBe(false);
+			expect(validateUploadAttachment('config.json', 1000, '123456789012345678', audioDir).valid).toBe(false);
+			expect(validateUploadAttachment('index.js', 1000, '123456789012345678', audioDir).valid).toBe(false);
 		});
 
 		test('rejects files exceeding maximum size', () => {
-			expect(processAttachment('huge_song.mp3', 51 * 1024 * 1024, 'user123').valid).toBe(false);
+			expect(validateUploadAttachment('huge_song.mp3', 51 * 1024 * 1024, '123456789012345678', audioDir).valid).toBe(false);
 		});
 
-		test('sanitizes traversal sequences and strips dangerous path characters in filenames', () => {
-			const res1 = processAttachment('../../exploit.mp3', 1024, 'user123');
+		test('sanitizes traversal sequences and strips dangerous path characters', () => {
+			const res1 = validateUploadAttachment('../../exploit.mp3', 1024, '123456789012345678', audioDir);
 			expect(res1.valid).toBe(true);
 			expect(res1.finalFilename).toBe('exploit.mp3');
-			expect(res1.destPath.startsWith(path.resolve(audioDir, 'user123'))).toBe(true);
-
-			const res2 = processAttachment('../../../evil_name.flac', 2048, 'user456');
-			expect(res2.valid).toBe(true);
-			expect(res2.finalFilename).toBe('evil_name.flac');
+			expect(res1.destPath.startsWith(path.resolve(audioDir, '123456789012345678'))).toBe(true);
 		});
 
 		test('accepts valid audio attachments within size limits', () => {
-			for (const ext of SUPPORTED_EXTENSIONS) {
-				const res = processAttachment(`valid_audio${ext}`, 5 * 1024 * 1024, 'user789');
+			for (const ext of SUPPORTED_AUDIO_EXTENSIONS) {
+				const res = validateUploadAttachment(`valid_audio${ext}`, 5 * 1024 * 1024, '123456789012345678', audioDir);
 				expect(res.valid).toBe(true);
 				expect(res.finalFilename).toBe(`valid_audio${ext}`);
 			}
+		});
+
+		test('validates Discord CDN URLs and rejects untrusted hosts/protocols', () => {
+			expect(validateDiscordCdnUrl('https://cdn.discordapp.com/attachments/1/2/song.mp3')).toBe(true);
+			expect(validateDiscordCdnUrl('https://media.discordapp.net/attachments/1/2/song.mp3')).toBe(true);
+			expect(validateDiscordCdnUrl('http://cdn.discordapp.com/attachments/1/2/song.mp3')).toBe(false);
+			expect(validateDiscordCdnUrl('https://evil.example.com/song.mp3')).toBe(false);
+			expect(validateDiscordCdnUrl('file:///etc/passwd')).toBe(false);
+		});
+
+		test('validates audio magic-byte headers', () => {
+			expect(isValidAudioBuffer(Buffer.from('ID3\x04\x00\x00\x00'), '.mp3')).toBe(true);
+			expect(isValidAudioBuffer(Buffer.from([0xff, 0xfb, 0x90, 0x00]), '.mp3')).toBe(true);
+			expect(isValidAudioBuffer(Buffer.from('RIFF\x24\x00\x00\x00WAVE'), '.wav')).toBe(true);
+			expect(isValidAudioBuffer(Buffer.from('fLaC\x00\x00\x00\x22'), '.flac')).toBe(true);
+			expect(isValidAudioBuffer(Buffer.from('OggS\x00\x02\x00\x00'), '.ogg')).toBe(true);
+			expect(isValidAudioBuffer(Buffer.from('OggS\x00\x02\x00\x00'), '.opus')).toBe(true);
+			expect(isValidAudioBuffer(Buffer.from('\x00\x00\x00\x18ftypM4A '), '.m4a')).toBe(true);
+			expect(isValidAudioBuffer(Buffer.from('#!/bin/sh\necho pwn'), '.mp3')).toBe(false);
 		});
 	});
 });

@@ -1,13 +1,30 @@
 const fs = require('node:fs/promises');
 const { existsSync } = require('node:fs');
 const path = require('node:path');
-const Sentry = require('@sentry/bun');
+const { captureException } = require('./sentry');
 
-const configPath = path.resolve(__dirname, '../guild_settings.json');
-const tempConfigPath = path.resolve(__dirname, '../guild_settings.json.tmp');
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 let cachedConfig = null;
+let loadPromise = null;
 let writeQueue = Promise.resolve();
+
+function getConfigPath() {
+	return process.env.GUILD_SETTINGS_PATH
+		? path.resolve(process.env.GUILD_SETTINGS_PATH)
+		: path.resolve(__dirname, '../guild_settings.json');
+}
+
+function safeJsonReviver(key, value) {
+	if (FORBIDDEN_KEYS.has(key)) {
+		return undefined;
+	}
+	return value;
+}
+
+function cloneSafe(obj) {
+	return JSON.parse(JSON.stringify(obj), safeJsonReviver);
+}
 
 /**
  * Loads configuration directly from disk.
@@ -15,30 +32,55 @@ let writeQueue = Promise.resolve();
  * Throws hard error on JSON syntax corruption or I/O access errors.
  */
 async function loadConfigFromDisk() {
+	const configPath = getConfigPath();
 	if (!existsSync(configPath)) {
 		return {};
 	}
 	const data = await fs.readFile(configPath, 'utf8');
-	return JSON.parse(data);
+	const parsed = JSON.parse(data, safeJsonReviver);
+	if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+		throw new Error('guild_settings.json must contain a JSON object.');
+	}
+	return parsed;
+}
+
+/**
+ * Ensures cachedConfig is populated once without racing concurrent updateConfig() calls.
+ */
+async function ensureConfigLoaded() {
+	if (cachedConfig !== null) return cachedConfig;
+
+	if (!loadPromise) {
+		loadPromise = loadConfigFromDisk()
+			.then((diskConfig) => {
+				if (cachedConfig === null) {
+					cachedConfig = diskConfig;
+				}
+				return cachedConfig;
+			})
+			.finally(() => {
+				loadPromise = null;
+			});
+	}
+
+	return loadPromise;
 }
 
 /**
  * Returns a deep-cloned snapshot of current configuration.
  */
 async function getConfig() {
-	if (!cachedConfig) {
+	if (cachedConfig === null) {
 		try {
-			cachedConfig = await loadConfigFromDisk();
+			await ensureConfigLoaded();
 		}
 		catch (error) {
-			if (Sentry && typeof Sentry.captureException === 'function') {
-				Sentry.captureException(error);
-			}
+			captureException(error);
 			console.error('Critical: Failed to read guild_settings.json:', error);
 			throw new Error('Failed to load guild configuration store: ' + error.message);
 		}
 	}
-	return JSON.parse(JSON.stringify(cachedConfig));
+	return cloneSafe(cachedConfig);
 }
 
 /**
@@ -49,40 +91,36 @@ async function getConfig() {
  */
 async function updateConfig(mutatorFn) {
 	const currentTask = (async () => {
-		// Decouple from previous write failures: absorb rejections so the queue is never poisoned
 		await writeQueue.catch(() => {
-			// Absorb previous queue rejection
+			// Absorb previous queue rejection so mutex is never poisoned
 		});
 
-		if (!cachedConfig) {
-			// Do not swallow read errors with fallback {} - must throw if corrupt/unreadable
-			cachedConfig = await loadConfigFromDisk();
+		if (cachedConfig === null) {
+			await ensureConfigLoaded();
 		}
 
-		// Deep clone draft to prevent in-memory dirty state if mutator or write fails
-		const draft = JSON.parse(JSON.stringify(cachedConfig));
+		const draft = cloneSafe(cachedConfig);
 		await mutatorFn(draft);
 
-		const tempFile = `${tempConfigPath}.${Date.now()}.${Math.random().toString(36).substring(2)}`;
-		const payload = JSON.stringify(draft, null, 4);
+		const configPath = getConfigPath();
+		await fs.mkdir(path.dirname(configPath), { recursive: true });
+		const tempFile = `${configPath}.tmp.${Date.now()}.${Math.random().toString(36).substring(2)}`;
+		const sanitizedDraft = cloneSafe(draft);
+		const payload = JSON.stringify(sanitizedDraft, null, 4);
 
 		try {
 			await fs.writeFile(tempFile, payload, 'utf8');
 			await fs.rename(tempFile, configPath);
-			// Commit in-memory cache ONLY after atomic rename succeeds on disk
-			cachedConfig = draft;
+			cachedConfig = sanitizedDraft;
 		}
 		catch (writeErr) {
-			// Clean up orphaned temp file if write or rename failed
 			try {
 				await fs.unlink(tempFile);
 			}
 			catch {
 				// Ignore temp file unlink failure
 			}
-			if (Sentry && typeof Sentry.captureException === 'function') {
-				Sentry.captureException(writeErr);
-			}
+			captureException(writeErr);
 			console.error('Critical: Error persisting atomic configuration:', writeErr);
 			throw writeErr;
 		}
@@ -96,9 +134,14 @@ async function updateConfig(mutatorFn) {
  * Legacy compatibility wrapper for saveConfig with atomic guarantee.
  */
 async function saveConfig(config) {
+	const snapshot = cloneSafe(config || {});
 	return updateConfig((draft) => {
 		Object.keys(draft).forEach((key) => delete draft[key]);
-		Object.assign(draft, config);
+		for (const key of Object.keys(snapshot)) {
+			if (!FORBIDDEN_KEYS.has(key)) {
+				draft[key] = snapshot[key];
+			}
+		}
 	});
 }
 
@@ -115,9 +158,30 @@ async function getGuildSettings(guildId) {
 	return config[guildId].settings;
 }
 
+/**
+ * Waits for all queued config writes to complete (used during graceful shutdown).
+ */
+async function flushWrites() {
+	await writeQueue.catch(() => {
+		// Ignore write failure during shutdown flush
+	});
+}
+
+/**
+ * Resets in-memory cache (intended exclusively for automated tests).
+ */
+function _resetCacheForTesting() {
+	cachedConfig = null;
+	loadPromise = null;
+	writeQueue = Promise.resolve();
+}
+
 module.exports = {
 	getConfig,
+	getConfigPath,
 	updateConfig,
 	saveConfig,
 	getGuildSettings,
+	flushWrites,
+	_resetCacheForTesting,
 };

@@ -3,12 +3,13 @@ const {
 	createAudioResource,
 	AudioPlayerStatus,
 	VoiceConnectionStatus,
+	VoiceConnectionDisconnectReason,
 	entersState,
 	joinVoiceChannel,
 	getVoiceConnection,
 } = require('@discordjs/voice');
-const Sentry = require('@sentry/bun');
-const { findAudioFile } = require('../utils/fileSearch');
+const { captureException } = require('../utils/sentry');
+const { findAudioFileAsync } = require('../utils/fileSearch');
 const { getConfig } = require('../utils/configManager');
 
 class GuildQueue {
@@ -21,14 +22,21 @@ class GuildQueue {
 		this.isSingleTrack = false;
 		this.isDestroyed = false;
 		this.consecutiveErrors = 0;
+		this.hasPlayedCurrentTrack = false;
 		this.idleTimer = null;
+		this.emptyChannelTimer = null;
+		this.reconnectTimer = null;
+		this.reconnectTimerResolve = null;
 		this.isReconnecting = false;
 
 		this.player = createAudioPlayer();
 
-		// Check for existing connection or join new one
 		const existingConnection = getVoiceConnection(guild.id);
-		if (existingConnection && existingConnection.joinConfig.channelId === voiceChannel.id) {
+		if (
+			existingConnection &&
+			existingConnection.joinConfig.channelId === voiceChannel.id &&
+			existingConnection.state.status !== VoiceConnectionStatus.Destroyed
+		) {
 			this.connection = existingConnection;
 		}
 		else {
@@ -39,7 +47,41 @@ class GuildQueue {
 			});
 		}
 
-		this.connection.subscribe(this.player);
+		this.subscription = this.connection.subscribe(this.player);
+
+		this._onPlayerIdle = (oldState) => {
+			this.handleIdle(oldState).catch((err) => {
+				captureException(err);
+				console.error(`[GuildQueue ${this.guild.id}] Unhandled error in handleIdle:`, err);
+			});
+		};
+		this._onPlayerPlaying = () => {
+			this.hasPlayedCurrentTrack = true;
+			this.consecutiveErrors = 0;
+			this.clearIdleTimer();
+		};
+		this._onPlayerError = (error) => {
+			captureException(error);
+			console.error(`[GuildQueue ${this.guild.id}] AudioPlayer Error:`, error.message);
+			this.consecutiveErrors++;
+			if (this.consecutiveErrors >= 3) {
+				console.error(`[GuildQueue ${this.guild.id}] Consecutive audio player errors threshold (3) reached. Halting playback.`);
+				this.player.stop(true);
+				this.startIdleTimer();
+			}
+			// Note: Do NOT manually advance queue here; @discordjs/voice emits Idle after error.
+		};
+		this._onConnError = (error) => {
+			captureException(error);
+			console.error(`[GuildQueue ${this.guild.id}] VoiceConnection Error:`, error.message);
+		};
+		this._onConnDisconnected = (oldState, newState) => {
+			this.handleDisconnect(oldState, newState).catch((err) => {
+				captureException(err);
+				console.error(`[GuildQueue ${this.guild.id}] Unhandled error in handleDisconnect:`, err);
+			});
+		};
+
 		this.setupListeners();
 
 		if (guild?.client) {
@@ -49,78 +91,97 @@ class GuildQueue {
 	}
 
 	setupListeners() {
-		this.player.on(AudioPlayerStatus.Idle, () => this.handleIdle());
+		this.player.on(AudioPlayerStatus.Idle, this._onPlayerIdle);
+		this.player.on(AudioPlayerStatus.Playing, this._onPlayerPlaying);
+		this.player.on('error', this._onPlayerError);
 
-		this.player.on(AudioPlayerStatus.Playing, () => {
-			this.consecutiveErrors = 0;
-			this.clearIdleTimer();
+		this.connection.on('error', this._onConnError);
+		this.connection.on(VoiceConnectionStatus.Disconnected, this._onConnDisconnected);
+	}
+
+	sleepReconnect(ms) {
+		return new Promise((resolve) => {
+			this.reconnectTimerResolve = resolve;
+			this.reconnectTimer = setTimeout(() => {
+				this.reconnectTimer = null;
+				this.reconnectTimerResolve = null;
+				resolve();
+			}, ms);
 		});
+	}
 
-		this.player.on('error', (error) => {
-			if (Sentry && typeof Sentry.captureException === 'function') {
-				Sentry.captureException(error);
-			}
-			console.error(`[GuildQueue ${this.guild.id}] AudioPlayer Error:`, error.message);
-			this.consecutiveErrors++;
-			if (this.consecutiveErrors >= 3) {
-				console.error(`[GuildQueue ${this.guild.id}] Consecutive audio player errors threshold (3) reached. Halting playback.`);
-				this.player.stop(true);
-				this.startIdleTimer();
-			}
-			// Note: Do NOT manually advance queue or call playNext here.
-			// @discordjs/voice automatically emits AudioPlayerStatus.Idle when player errors occur,
-			// which triggers handleIdle() cleanly and avoids double-skipping tracks.
-		});
+	clearReconnectTimer() {
+		if (this.reconnectTimer) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
+		if (this.reconnectTimerResolve) {
+			const resolve = this.reconnectTimerResolve;
+			this.reconnectTimerResolve = null;
+			resolve();
+		}
+	}
 
-		this.connection.on('error', (error) => {
-			if (Sentry && typeof Sentry.captureException === 'function') {
-				Sentry.captureException(error);
-			}
-			console.error(`[GuildQueue ${this.guild.id}] VoiceConnection Error:`, error.message);
-		});
+	async handleDisconnect(oldState, newState) {
+		if (this.isDestroyed) return;
 
-		this.connection.on(VoiceConnectionStatus.Disconnected, async (oldState, newState) => {
-			if (this.isDestroyed) return;
+		// Manual disconnect should tear down cleanly rather than attempt rejoin
+		if (newState.reason === VoiceConnectionDisconnectReason.Manual) {
+			this.destroy();
+			return;
+		}
 
-			// Reason 0 = WebSocketClose; 4014: Channel deleted or kicked from channel
-			if (newState.reason === 0 && newState.closeCode === 4014) {
-				try {
-					await entersState(this.connection, VoiceConnectionStatus.Connecting, 5000);
-				}
-				catch {
-					this.destroy();
-				}
-				return;
-			}
-
-			if (this.isReconnecting) return;
-			this.isReconnecting = true;
-
+		// Close code 4014: channel deleted, kicked, or moved between channels
+		if (
+			newState.reason === VoiceConnectionDisconnectReason.WebSocketClose &&
+			newState.closeCode === 4014
+		) {
 			try {
 				await Promise.race([
 					entersState(this.connection, VoiceConnectionStatus.Signalling, 5000),
 					entersState(this.connection, VoiceConnectionStatus.Connecting, 5000),
 				]);
-				this.isReconnecting = false;
 			}
 			catch {
-				for (let attempt = 1; attempt <= 5; attempt++) {
-					if (this.isDestroyed) return;
-					try {
-						console.log(`[GuildQueue ${this.guild.id}] Voice reconnect attempt ${attempt}/5...`);
-						this.connection.rejoin();
-						await entersState(this.connection, VoiceConnectionStatus.Ready, 5000);
-						this.isReconnecting = false;
-						return;
-					}
-					catch {
-						await new Promise((resolve) => setTimeout(resolve, attempt * 2000));
-					}
-				}
-				console.warn(`[GuildQueue ${this.guild.id}] Voice reconnection failed after 5 attempts. Destroying queue.`);
 				this.destroy();
 			}
-		});
+			return;
+		}
+
+		if (this.isReconnecting) return;
+		this.isReconnecting = true;
+
+		try {
+			await Promise.race([
+				entersState(this.connection, VoiceConnectionStatus.Signalling, 5000),
+				entersState(this.connection, VoiceConnectionStatus.Connecting, 5000),
+			]);
+			this.isReconnecting = false;
+		}
+		catch {
+			for (let attempt = 1; attempt <= 5; attempt++) {
+				if (this.isDestroyed) return;
+				try {
+					console.log(`[GuildQueue ${this.guild.id}] Voice reconnect attempt ${attempt}/5...`);
+					const rejoined = this.connection.rejoin();
+					if (!rejoined) {
+						console.warn(`[GuildQueue ${this.guild.id}] connection.rejoin() returned false. Aborting reconnect.`);
+						break;
+					}
+					await entersState(this.connection, VoiceConnectionStatus.Ready, 5000);
+					this.isReconnecting = false;
+					return;
+				}
+				catch {
+					if (attempt < 5 && !this.isDestroyed) {
+						await this.sleepReconnect(attempt * 2000);
+					}
+				}
+			}
+			this.isReconnecting = false;
+			console.warn(`[GuildQueue ${this.guild.id}] Voice reconnection failed after 5 attempts. Destroying queue.`);
+			this.destroy();
+		}
 	}
 
 	setPlaylist(songs, shuffle = false, isSingleTrack = false) {
@@ -141,6 +202,11 @@ class GuildQueue {
 
 	shuffle() {
 		if (this.songs.length <= 1) return;
+		if (this.index < 0 || this.index >= this.songs.length) {
+			this.shuffleAll();
+			this.index = 0;
+			return;
+		}
 		const currentSong = this.songs[this.index];
 		const remaining = this.songs.filter((_, idx) => idx !== this.index);
 		for (let i = remaining.length - 1; i > 0; i--) {
@@ -152,16 +218,19 @@ class GuildQueue {
 	}
 
 	async play() {
-		if (this.isDestroyed || this.songs.length === 0) return;
+		if (this.isDestroyed || this.songs.length === 0) return false;
 
 		let attempts = 0;
 		const maxAttempts = this.songs.length;
 
 		while (attempts < maxAttempts) {
+			if (this.isDestroyed) return false;
+
 			if (this.index >= this.songs.length) {
 				this.index = 0;
 				try {
 					const config = await getConfig();
+					if (this.isDestroyed) return false;
 					if (config[this.guild.id]?.settings?.shuffle) {
 						this.shuffleAll();
 					}
@@ -172,18 +241,18 @@ class GuildQueue {
 			}
 
 			const song = this.songs[this.index];
-			const filePath = findAudioFile(song);
+			const filePath = await findAudioFileAsync(song);
+			if (this.isDestroyed) return false;
 
 			if (filePath) {
 				try {
+					this.hasPlayedCurrentTrack = false;
 					const resource = createAudioResource(filePath);
 					this.player.play(resource);
-					return;
+					return true;
 				}
 				catch (err) {
-					if (Sentry && typeof Sentry.captureException === 'function') {
-						Sentry.captureException(err);
-					}
+					captureException(err);
 					console.error(`[GuildQueue ${this.guild.id}] Failed to create audio resource for ${song}:`, err);
 				}
 			}
@@ -195,44 +264,72 @@ class GuildQueue {
 
 		console.error(`[GuildQueue ${this.guild.id}] No playable tracks found in playlist.`);
 		this.startIdleTimer();
+		return false;
 	}
 
-	async handleIdle() {
+	async handleIdle(oldState) {
 		if (this.isDestroyed || this.consecutiveErrors >= 3) return;
+
+		if (this.songs.length === 0) {
+			this.startIdleTimer();
+			return;
+		}
+
+		// Guard against corrupt/0-byte files transitioning Buffering -> Idle without emitting 'error'
+		if (!this.hasPlayedCurrentTrack && oldState && oldState.status !== AudioPlayerStatus.Playing) {
+			this.consecutiveErrors++;
+			if (this.consecutiveErrors >= 3) {
+				console.error(`[GuildQueue ${this.guild.id}] Consecutive immediate idle failures (3) reached. Halting playback.`);
+				this.startIdleTimer();
+				return;
+			}
+		}
 
 		if (this.isSingleTrack) {
 			try {
 				const config = await getConfig();
+				if (this.isDestroyed) return;
 				if (config[this.guild.id]?.settings?.repeat && this.consecutiveErrors < 3) {
-					this.play();
+					await this.play();
 					return;
 				}
 			}
 			catch (err) {
 				console.error(`[GuildQueue ${this.guild.id}] Error reading config in handleIdle:`, err);
 			}
-			this.startIdleTimer();
+			if (!this.isDestroyed) {
+				this.startIdleTimer();
+			}
 			return;
 		}
 
 		this.index++;
 		if (this.index >= this.songs.length) {
-			this.index = 0;
+			let config = {};
 			try {
-				const config = await getConfig();
-				if (config[this.guild.id]?.settings?.shuffle) {
-					this.shuffleAll();
-				}
+				config = await getConfig();
+				if (this.isDestroyed) return;
 			}
 			catch {
 				// Ignore config read error during idle advancement
 			}
+
+			if (config[this.guild.id]?.settings?.repeat === false) {
+				this.startIdleTimer();
+				return;
+			}
+
+			this.index = 0;
+			if (config[this.guild.id]?.settings?.shuffle) {
+				this.shuffleAll();
+			}
 		}
 
-		this.play();
+		await this.play();
 	}
 
 	startIdleTimer(timeoutMs = 5 * 60 * 1000) {
+		if (this.isDestroyed) return;
 		this.clearIdleTimer();
 		this.idleTimer = setTimeout(() => {
 			console.log(`[GuildQueue ${this.guild.id}] Inactivity timeout reached. Destroying queue.`);
@@ -247,38 +344,72 @@ class GuildQueue {
 		}
 	}
 
-	stop() {
-		if (this.player) {
-			this.player.removeAllListeners();
-			this.player.stop(true);
+	startEmptyChannelTimer(timeoutMs = 5 * 60 * 1000) {
+		if (this.isDestroyed || this.emptyChannelTimer) return;
+		this.emptyChannelTimer = setTimeout(() => {
+			this.emptyChannelTimer = null;
+			console.log(`[GuildQueue ${this.guild.id}] Voice channel empty timeout reached. Destroying queue.`);
+			this.destroy();
+		}, timeoutMs);
+	}
+
+	clearEmptyChannelTimer() {
+		if (this.emptyChannelTimer) {
+			clearTimeout(this.emptyChannelTimer);
+			this.emptyChannelTimer = null;
 		}
+	}
+
+	stop() {
 		this.destroy();
 	}
 
-	destroy() {
+	destroy({ destroyConnection = true } = {}) {
 		if (this.isDestroyed) return;
 		this.isDestroyed = true;
 		this.clearIdleTimer();
+		this.clearEmptyChannelTimer();
+		this.clearReconnectTimer();
+
+		if (this.subscription && typeof this.subscription.unsubscribe === 'function') {
+			try {
+				this.subscription.unsubscribe();
+			}
+			catch {
+				// Ignore subscription cleanup errors
+			}
+			this.subscription = null;
+		}
 
 		if (this.player) {
-			this.player.removeAllListeners();
-			this.player.stop(true);
+			try {
+				this.player.stop(true);
+			}
+			catch {
+				// Ignore stop errors during teardown
+			}
+			this.player.off(AudioPlayerStatus.Idle, this._onPlayerIdle);
+			this.player.off(AudioPlayerStatus.Playing, this._onPlayerPlaying);
+			this.player.off('error', this._onPlayerError);
 		}
 
 		if (this.connection) {
-			this.connection.removeAllListeners();
-			try {
-				this.connection.destroy();
+			if (destroyConnection && this.connection.state?.status !== VoiceConnectionStatus.Destroyed) {
+				try {
+					this.connection.destroy();
+				}
+				catch {
+					// Ignore voice connection destroy error
+				}
 			}
-			catch {
-				// Ignore voice connection destroy error
-			}
+			this.connection.off('error', this._onConnError);
+			this.connection.off(VoiceConnectionStatus.Disconnected, this._onConnDisconnected);
 		}
 
-		if (this.guild?.client?.musicQueues) {
+		if (this.guild?.client?.musicQueues?.get(this.guild.id) === this) {
 			this.guild.client.musicQueues.delete(this.guild.id);
 		}
-		if (this.guild?.client?.musicQueue) {
+		if (this.guild?.client?.musicQueue?.get(this.guild.id) === this) {
 			this.guild.client.musicQueue.delete(this.guild.id);
 		}
 	}

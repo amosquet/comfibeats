@@ -1,18 +1,28 @@
-const { SlashCommandBuilder } = require('discord.js');
+const { SlashCommandBuilder, MessageFlags, InteractionContextType } = require('discord.js');
 const { joinVoiceChannel } = require('@discordjs/voice');
 const { updateConfig } = require('../../utils/configManager');
-const Sentry = require('@sentry/bun');
+const { captureException } = require('../../utils/sentry');
 const { checkModPermission } = require('../../utils/permissions');
+const { validateVoiceChannel } = require('../../utils/validation');
+const { attachSafeVoiceListeners } = require('../../utils/voice');
 
 module.exports = {
 	data: new SlashCommandBuilder()
 		.setName('autojoin')
-		.setDescription('Toggles auto-join for the default voice channel.'),
+		.setDescription('Toggles auto-join for the default voice channel.')
+		.setContexts(InteractionContextType.Guild),
 	async execute(interaction) {
+		if (!interaction.guild) {
+			return interaction.reply({
+				content: 'This command can only be used in a server.',
+				flags: MessageFlags.Ephemeral,
+			});
+		}
+
 		if (!(await checkModPermission(interaction))) {
 			return interaction.reply({
 				content: 'You do not have permission to use this command.',
-				ephemeral: true,
+				flags: MessageFlags.Ephemeral,
 			});
 		}
 
@@ -41,35 +51,37 @@ module.exports = {
 			});
 		}
 		catch (err) {
-			if (Sentry && typeof Sentry.captureException === 'function') {
-				Sentry.captureException(err);
-			}
+			captureException(err);
 			console.error('[autoJoin.js] Error saving config:', err);
 			return interaction.reply({
 				content: 'Failed to save settings.',
-				ephemeral: true,
+				flags: MessageFlags.Ephemeral,
 			});
 		}
 
 		let replyMessage = `Auto-join has been turned **${newAutoVC ? 'ON' : 'OFF'}**.`;
 
-		// If turned ON, join the channel immediately
 		if (newAutoVC) {
 			if (targetChannelId) {
-				try {
-					joinVoiceChannel({
-						channelId: targetChannelId,
-						guildId: guildId,
-						adapterCreator: interaction.guild.voiceAdapterCreator,
-					});
-					replyMessage += ` Joining voice channel <#${targetChannelId}>.`;
+				const vcCheck = validateVoiceChannel(interaction.guild, targetChannelId, interaction.member);
+				if (!vcCheck.valid) {
+					replyMessage += ` Could not auto-join: ${vcCheck.error}`;
 				}
-				catch (error) {
-					if (Sentry && typeof Sentry.captureException === 'function') {
-						Sentry.captureException(error);
+				else {
+					try {
+						const connection = joinVoiceChannel({
+							channelId: vcCheck.channel.id,
+							guildId: guildId,
+							adapterCreator: interaction.guild.voiceAdapterCreator,
+						});
+						attachSafeVoiceListeners(connection, guildId);
+						replyMessage += ` Joining voice channel <#${vcCheck.channel.id}>.`;
 					}
-					console.error('[autoJoin.js] Failed to join voice channel:', error);
-					replyMessage += ' Failed to join voice channel.';
+					catch (error) {
+						captureException(error);
+						console.error('[autoJoin.js] Failed to join voice channel:', error);
+						replyMessage += ' Failed to join voice channel.';
+					}
 				}
 			}
 			else {

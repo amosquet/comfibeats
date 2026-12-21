@@ -1,11 +1,11 @@
-const { SlashCommandBuilder } = require('discord.js');
+const { SlashCommandBuilder, MessageFlags, InteractionContextType } = require('discord.js');
 const fs = require('node:fs');
 const path = require('node:path');
-const Sentry = require('@sentry/bun');
-const { checkModPermission } = require('../../utils/permissions');
+const { captureException } = require('../../utils/sentry');
+const { checkBotOwner } = require('../../utils/permissions');
 
 /**
- * Recursively locates a command file across all subdirectories in commands/
+ * Fallback lookup that locates a command file across subdirectories by matching data.name.
  * @param {string} commandName
  * @returns {string|null}
  */
@@ -15,10 +15,18 @@ function findCommandPath(commandName) {
 		const folders = fs.readdirSync(foldersPath);
 		for (const folder of folders) {
 			const subPath = path.join(foldersPath, folder);
-			if (fs.statSync(subPath).isDirectory()) {
-				const filePath = path.join(subPath, `${commandName}.js`);
-				if (fs.existsSync(filePath)) {
-					return filePath;
+			if (!fs.statSync(subPath).isDirectory()) continue;
+			const files = fs.readdirSync(subPath).filter((file) => file.endsWith('.js'));
+			for (const file of files) {
+				const candidate = path.join(subPath, file);
+				try {
+					const mod = require(candidate);
+					if (mod?.data?.name === commandName) {
+						return candidate;
+					}
+				}
+				catch {
+					// Ignore broken unrelated command files while scanning
 				}
 			}
 		}
@@ -32,7 +40,8 @@ function findCommandPath(commandName) {
 module.exports = {
 	data: new SlashCommandBuilder()
 		.setName('reload')
-		.setDescription('Reloads a command.')
+		.setDescription('Reloads a command (Owner only).')
+		.setContexts(InteractionContextType.Guild)
 		.addStringOption((option) =>
 			option
 				.setName('command')
@@ -40,10 +49,10 @@ module.exports = {
 				.setRequired(true),
 		),
 	async execute(interaction) {
-		if (!(await checkModPermission(interaction))) {
+		if (!(await checkBotOwner(interaction))) {
 			return interaction.reply({
 				content: 'You do not have permission to use this command.',
-				ephemeral: true,
+				flags: MessageFlags.Ephemeral,
 			});
 		}
 
@@ -55,41 +64,47 @@ module.exports = {
 		if (!command) {
 			return interaction.reply({
 				content: `There is no command with name \`${commandName}\`!`,
-				ephemeral: true,
+				flags: MessageFlags.Ephemeral,
 			});
 		}
 
-		const targetPath = findCommandPath(command.data.name);
-		if (!targetPath) {
+		const targetPath = command.filePath || findCommandPath(command.data.name);
+		if (!targetPath || !fs.existsSync(targetPath)) {
 			return interaction.reply({
 				content: `Could not locate file for command \`${command.data.name}\`.`,
-				ephemeral: true,
+				flags: MessageFlags.Ephemeral,
 			});
 		}
 
 		try {
-			delete require.cache[require.resolve(targetPath)];
-			const newCommand = require(targetPath);
+			const resolvedPath = require.resolve(targetPath);
+			delete require.cache[resolvedPath];
+			const newCommand = require(resolvedPath);
 
 			if (!newCommand.data || !newCommand.execute) {
 				throw new Error(`Command at ${targetPath} is missing a required "data" or "execute" property.`);
 			}
 
+			newCommand.filePath = targetPath;
 			interaction.client.commands.set(newCommand.data.name, newCommand);
 			await interaction.reply({
 				content: `Command \`${newCommand.data.name}\` was reloaded!`,
-				ephemeral: true,
+				flags: MessageFlags.Ephemeral,
 			});
 		}
 		catch (error) {
-			if (Sentry && typeof Sentry.captureException === 'function') {
-				Sentry.captureException(error);
-			}
+			captureException(error);
 			console.error(`[reload.js] Error while reloading command \`${command.data.name}\`:`, error);
-			await interaction.reply({
+			const payload = {
 				content: `❌ Failed to reload command \`${command.data.name}\`. Check server logs for details.`,
-				ephemeral: true,
-			});
+				flags: MessageFlags.Ephemeral,
+			};
+			if (interaction.replied || interaction.deferred) {
+				await interaction.followUp(payload).catch((e) => console.error(e));
+			}
+			else {
+				await interaction.reply(payload).catch((e) => console.error(e));
+			}
 		}
 	},
 };

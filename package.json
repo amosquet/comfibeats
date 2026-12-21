@@ -2,6 +2,7 @@
   "name": "comfibeats",
   "version": "1.0.0",
   "private": true,
+  "type": "commonjs",
   "main": "index.js",
   "scripts": {
     "start": "bun index.js",
@@ -16,6 +17,7 @@
     "bun": ">=1.0.0"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.1",
     "@types/bun": "latest",
     "eslint": "^9.39.1"
   },

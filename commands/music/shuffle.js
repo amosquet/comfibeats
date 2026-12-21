@@ -1,12 +1,13 @@
-const { SlashCommandBuilder } = require('discord.js');
+const { SlashCommandBuilder, MessageFlags, InteractionContextType } = require('discord.js');
 const { updateConfig } = require('../../utils/configManager');
 const { checkModPermission, checkVoiceProximity } = require('../../utils/permissions');
-const Sentry = require('@sentry/bun');
+const { captureException } = require('../../utils/sentry');
 
 module.exports = {
 	data: new SlashCommandBuilder()
 		.setName('shuffle')
 		.setDescription('Toggle shuffle setting or shuffle current queue')
+		.setContexts(InteractionContextType.Guild)
 		.addBooleanOption((option) =>
 			option
 				.setName('enable')
@@ -14,15 +15,21 @@ module.exports = {
 				.setRequired(false),
 		),
 	async execute(interaction) {
+		if (!interaction.guild) {
+			return interaction.reply({
+				content: 'This command can only be used in a server.',
+				flags: MessageFlags.Ephemeral,
+			});
+		}
+
 		const enable = interaction.options.getBoolean('enable');
 		const guildId = interaction.guild.id;
 
 		if (enable !== null) {
-			// Modifying server configuration setting
 			if (!(await checkModPermission(interaction))) {
 				return interaction.reply({
 					content: 'You do not have permission to modify server settings.',
-					ephemeral: true,
+					flags: MessageFlags.Ephemeral,
 				});
 			}
 
@@ -40,28 +47,34 @@ module.exports = {
 				return interaction.reply(`Shuffle setting has been set to: \`${enable}\``);
 			}
 			catch (e) {
-				if (Sentry && typeof Sentry.captureException === 'function') {
-					Sentry.captureException(e);
-				}
+				captureException(e);
 				console.error('[shuffle.js] Error saving settings:', e);
-				return interaction.reply({
+				const payload = {
 					content: 'There was an error saving the settings.',
-					ephemeral: true,
-				});
+					flags: MessageFlags.Ephemeral,
+				};
+				if (interaction.replied || interaction.deferred) {
+					return interaction.followUp(payload).catch((err) => console.error(err));
+				}
+				return interaction.reply(payload).catch((err) => console.error(err));
 			}
 		}
 		else {
-			// Shuffling the currently active playback queue
 			const proximity = checkVoiceProximity(interaction);
 			if (!proximity.allowed) {
-				return interaction.reply({ content: proximity.message, ephemeral: true });
+				return interaction.reply({
+					content: proximity.message,
+					flags: MessageFlags.Ephemeral,
+				});
 			}
 
-			const queue = interaction.client.musicQueue?.get(guildId);
+			const queue =
+				interaction.client.musicQueues?.get(guildId) ||
+				interaction.client.musicQueue?.get(guildId);
 			if (!queue || !queue.songs || queue.songs.length === 0) {
 				return interaction.reply({
 					content: 'No music queue found to shuffle.',
-					ephemeral: true,
+					flags: MessageFlags.Ephemeral,
 				});
 			}
 
@@ -80,7 +93,7 @@ module.exports = {
 					];
 				}
 
-				queue.songs = [currentSong, ...songsToShuffle];
+				queue.songs = currentSong !== undefined ? [currentSong, ...songsToShuffle] : songsToShuffle;
 				queue.index = 0;
 			}
 

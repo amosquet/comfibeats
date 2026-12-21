@@ -1,54 +1,92 @@
 const { REST, Routes } = require('discord.js');
-// const { guildId } = require('./config.json');
-const token = process.env.DISCORD_AUTH;
-const clientId = process.env.CLIENT_ID;
 const fs = require('node:fs');
 const path = require('node:path');
 
-const commands = [];
-// Grab all the command folders from the commands directory you created earlier
-const foldersPath = path.join(__dirname, 'commands');
-const commandFolders = fs.readdirSync(foldersPath);
+const token = process.env.DISCORD_AUTH;
+const clientId = process.env.CLIENT_ID;
+const deployGlobal = process.argv.includes('--global');
 
-for (const folder of commandFolders) {
-	// Grab all the command files from the commands directory you created earlier
-	const commandsPath = path.join(foldersPath, folder);
-	const commandFiles = fs.readdirSync(commandsPath).filter((file) => file.endsWith('.js'));
-	// Grab the SlashCommandBuilder#toJSON() output of each command's data for deployment
-	for (const file of commandFiles) {
-		const filePath = path.join(commandsPath, file);
-		const command = require(filePath);
-		if ('data' in command && 'execute' in command) {
-			commands.push(command.data.toJSON());
-		}
-		else {
-			console.log(`[WARNING] The command at ${filePath} is missing a required "data" or "execute" property.`);
+if (!token || !clientId) {
+	console.error('Error: DISCORD_AUTH and CLIENT_ID environment variables must be set.');
+	process.exit(1);
+}
+
+const commands = [];
+const foldersPath = path.join(__dirname, 'commands');
+if (fs.existsSync(foldersPath)) {
+	const commandFolders = fs.readdirSync(foldersPath);
+
+	for (const folder of commandFolders) {
+		const commandsPath = path.join(foldersPath, folder);
+		if (!fs.statSync(commandsPath).isDirectory()) continue;
+
+		const commandFiles = fs.readdirSync(commandsPath).filter((file) => file.endsWith('.js'));
+		for (const file of commandFiles) {
+			const filePath = path.join(commandsPath, file);
+			const command = require(filePath);
+			if ('data' in command && 'execute' in command) {
+				commands.push(command.data.toJSON());
+			}
+			else {
+				console.warn(`[WARNING] The command at ${filePath} is missing a required "data" or "execute" property.`);
+			}
 		}
 	}
 }
 
-// pull all guild IDs from guild_settings.json
-const guildSettingsPath = path.join(__dirname, 'guild_settings.json');
-const guildSettings = JSON.parse(fs.readFileSync(guildSettingsPath, 'utf8'));
-const guildIds = Object.keys(guildSettings);
+const guildSettingsPath = process.env.GUILD_SETTINGS_PATH
+	? path.resolve(process.env.GUILD_SETTINGS_PATH)
+	: path.join(__dirname, 'guild_settings.json');
 
+let guildIds = [];
+if (!deployGlobal && fs.existsSync(guildSettingsPath)) {
+	try {
+		const guildSettings = JSON.parse(fs.readFileSync(guildSettingsPath, 'utf8'));
+		if (guildSettings && typeof guildSettings === 'object' && !Array.isArray(guildSettings)) {
+			guildIds = Object.keys(guildSettings);
+		}
+	}
+	catch (err) {
+		console.error(`Failed to parse ${guildSettingsPath}:`, err);
+		process.exit(1);
+	}
+}
 
-// Construct and prepare an instance of the REST module
 const rest = new REST().setToken(token);
 
-// and deploy your commands!
 (async () => {
 	try {
 		console.log(`Started refreshing ${commands.length} application (/) commands.`);
 
-		// The put method is used to fully refresh all commands in the guild with the current set
+		if (deployGlobal || guildIds.length === 0) {
+			const reason = deployGlobal
+				? '--global flag provided'
+				: `no guilds found in ${path.basename(guildSettingsPath)}`;
+			console.log(`Deploying commands globally (${reason}).`);
+			const data = await rest.put(Routes.applicationCommands(clientId), { body: commands });
+			console.log(`Successfully reloaded ${data.length} global application (/) commands.`);
+			return;
+		}
+
+		let failures = 0;
 		for (const guildId of guildIds) {
-			const data = await rest.put(Routes.applicationGuildCommands(clientId, guildId), { body: commands });
-			console.log(`Successfully reloaded ${data.length} application (/) commands in guild ${guildId}.`);
+			try {
+				const data = await rest.put(Routes.applicationGuildCommands(clientId, guildId), { body: commands });
+				console.log(`Successfully reloaded ${data.length} application (/) commands in guild ${guildId}.`);
+			}
+			catch (guildError) {
+				failures++;
+				console.error(`Failed to deploy commands in guild ${guildId}:`, guildError);
+			}
+		}
+
+		if (failures > 0) {
+			console.error(`Command deployment completed with ${failures} guild failure(s).`);
+			process.exit(1);
 		}
 	}
 	catch (error) {
-		// And of course, make sure you catch and log any errors!
-		console.error(error);
+		console.error('Fatal error deploying commands:', error);
+		process.exit(1);
 	}
 })();

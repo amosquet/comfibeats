@@ -1,11 +1,14 @@
-const { SlashCommandBuilder, PermissionFlagsBits } = require('discord.js');
-const Sentry = require('@sentry/bun');
+const { SlashCommandBuilder, PermissionFlagsBits, MessageFlags, InteractionContextType } = require('discord.js');
+const { captureMessage } = require('../../utils/sentry');
+const { checkBotOwner } = require('../../utils/permissions');
 
 module.exports = {
+	cooldown: 10,
 	data: new SlashCommandBuilder()
 		.setName('debug-sentry')
-		.setDescription('Tests Sentry integration by triggering various events')
+		.setDescription('Tests Sentry integration by triggering various events (Owner only)')
 		.setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+		.setContexts(InteractionContextType.Guild)
 		.addStringOption((option) =>
 			option
 				.setName('type')
@@ -19,11 +22,18 @@ module.exports = {
 				),
 		),
 	async execute(interaction) {
+		if (!(await checkBotOwner(interaction))) {
+			return interaction.reply({
+				content: 'You do not have permission to use this command.',
+				flags: MessageFlags.Ephemeral,
+			});
+		}
+
 		const type = interaction.options.getString('type');
 
 		await interaction.reply({
 			content: `Triggering Sentry ${type}...`,
-			ephemeral: true,
+			flags: MessageFlags.Ephemeral,
 		});
 
 		switch (type) {
@@ -38,19 +48,19 @@ module.exports = {
 			process.emitWarning(
 				'Sentry Debug Warning: This is a test process warning.',
 				{
-					name: 'SentryDebugTestWarning',
-					detail: 'This should be captured by the new process.on(\'warning\') handler.',
+					type: 'SentryDebugTestWarning',
+					detail: 'This should be captured by the process warning handler.',
 				},
 			);
 			break;
 		case 'message':
-			Sentry.captureMessage('Sentry Debug Message: This is a test message.');
+			captureMessage('Sentry Debug Message: This is a test message.');
 			break;
 		}
 
 		await interaction.followUp({
 			content: `Sentry ${type} triggered. Please check your Sentry dashboard.`,
-			ephemeral: true,
+			flags: MessageFlags.Ephemeral,
 		});
 	},
 };

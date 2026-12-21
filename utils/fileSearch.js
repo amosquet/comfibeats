@@ -1,58 +1,158 @@
 const path = require('node:path');
 const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const { SUPPORTED_AUDIO_EXTENSIONS, isPathInside } = require('./validation');
 
-/**
- * Checks whether a targetPath is strictly inside a baseDir.
- * @param {string} baseDir Base directory path
- * @param {string} targetPath Target file/directory path
- * @returns {boolean} True if targetPath is inside baseDir, false otherwise
- */
-function isPathInside(baseDir, targetPath) {
-	const rel = path.relative(baseDir, targetPath);
-	return !rel.startsWith('..') && !path.isAbsolute(rel);
+function getAudioDir() {
+	return process.env.AUDIO_DIR
+		? path.resolve(process.env.AUDIO_DIR)
+		: path.resolve(__dirname, '../audio');
+}
+
+function isSupportedAudioFile(filePath) {
+	return SUPPORTED_AUDIO_EXTENSIONS.includes(path.extname(filePath).toLowerCase());
+}
+
+function hasUnsafeInput(filename) {
+	if (!filename || typeof filename !== 'string' || filename.includes('\0')) return true;
+	if (path.isAbsolute(filename)) return true;
+	const segments = filename.split(/[/\\]+/);
+	return segments.includes('..');
 }
 
 /**
- * Searches for an audio file by name in the audio directory and its subdirectories with strict path sandboxing.
- * @param {string} filename The name of the file to find
+ * Searches for an audio file by name in the audio directory and its subdirectories
+ * with strict path sandboxing, symlink protection, and audio extension filtering.
+ * @param {string} filename The name or relative path of the file to find
  * @returns {string|null} The absolute path to the file, or null if not found
  */
 function findAudioFile(filename) {
-	if (!filename || typeof filename !== 'string') return null;
-	const audioDir = path.resolve(__dirname, '../audio');
+	if (hasUnsafeInput(filename)) return null;
 
-	// Sanitize: allow subdirectories inside audioDir, but reject traversal outside audioDir
-	const directPath = path.resolve(audioDir, filename);
+	const audioDir = getAudioDir();
+	if (!fs.existsSync(audioDir)) return null;
 
-	if (isPathInside(audioDir, directPath) && fs.existsSync(directPath) && fs.statSync(directPath).isFile()) {
-		return directPath;
+	let realAudioDir;
+	try {
+		realAudioDir = fs.realpathSync(audioDir);
+	}
+	catch {
+		return null;
 	}
 
-	// Fallback: search recursively strictly by base filename
+	const directPath = path.resolve(audioDir, filename);
+	if (isPathInside(audioDir, directPath) && isSupportedAudioFile(directPath) && fs.existsSync(directPath)) {
+		try {
+			const stat = fs.lstatSync(directPath);
+			if (stat.isFile() && !stat.isSymbolicLink()) {
+				const realTarget = fs.realpathSync(directPath);
+				if (isPathInside(realAudioDir, realTarget)) {
+					return realTarget;
+				}
+			}
+		}
+		catch {
+			return null;
+		}
+	}
+
+	// Only fall back to recursive basename lookup if input is a single safe basename or nested relative path without traversal
 	const safeBaseName = path.basename(filename);
-	return searchRecursive(audioDir, safeBaseName);
+	if (!safeBaseName || !isSupportedAudioFile(safeBaseName)) return null;
+	return searchRecursive(realAudioDir, realAudioDir, safeBaseName);
 }
 
-function searchRecursive(dir, targetName) {
-	if (!fs.existsSync(dir)) return null;
-	const files = fs.readdirSync(dir);
+function searchRecursive(realAudioDir, dir, targetName) {
+	let entries;
+	try {
+		entries = fs.readdirSync(dir, { withFileTypes: true });
+	}
+	catch {
+		return null;
+	}
 
-	for (const file of files) {
-		const fullPath = path.join(dir, file);
-		const stat = fs.statSync(fullPath);
+	for (const entry of entries) {
+		if (entry.isSymbolicLink()) continue;
+		const fullPath = path.join(dir, entry.name);
 
-		if (stat.isDirectory()) {
-			const found = searchRecursive(fullPath, targetName);
+		if (entry.isDirectory()) {
+			const found = searchRecursive(realAudioDir, fullPath, targetName);
 			if (found) return found;
 		}
-		else if (file.toLowerCase() === targetName.toLowerCase()) {
-			return fullPath;
+		else if (entry.isFile() && entry.name.toLowerCase() === targetName.toLowerCase() && isSupportedAudioFile(entry.name)) {
+			if (isPathInside(realAudioDir, fullPath)) {
+				return fullPath;
+			}
+		}
+	}
+	return null;
+}
+
+/**
+ * Non-blocking async version of findAudioFile() for use during live voice playback and slash commands.
+ */
+async function findAudioFileAsync(filename) {
+	if (hasUnsafeInput(filename)) return null;
+
+	const audioDir = getAudioDir();
+	let realAudioDir;
+	try {
+		realAudioDir = await fsp.realpath(audioDir);
+	}
+	catch {
+		return null;
+	}
+
+	const directPath = path.resolve(audioDir, filename);
+	if (isPathInside(audioDir, directPath) && isSupportedAudioFile(directPath)) {
+		try {
+			const stat = await fsp.lstat(directPath);
+			if (stat.isFile() && !stat.isSymbolicLink()) {
+				const realTarget = await fsp.realpath(directPath);
+				if (isPathInside(realAudioDir, realTarget)) {
+					return realTarget;
+				}
+			}
+		}
+		catch {
+			// Fall through to recursive basename search
+		}
+	}
+
+	const safeBaseName = path.basename(filename);
+	if (!safeBaseName || !isSupportedAudioFile(safeBaseName)) return null;
+	return searchRecursiveAsync(realAudioDir, realAudioDir, safeBaseName);
+}
+
+async function searchRecursiveAsync(realAudioDir, dir, targetName) {
+	let entries;
+	try {
+		entries = await fsp.readdir(dir, { withFileTypes: true });
+	}
+	catch {
+		return null;
+	}
+
+	for (const entry of entries) {
+		if (entry.isSymbolicLink()) continue;
+		const fullPath = path.join(dir, entry.name);
+
+		if (entry.isDirectory()) {
+			const found = await searchRecursiveAsync(realAudioDir, fullPath, targetName);
+			if (found) return found;
+		}
+		else if (entry.isFile() && entry.name.toLowerCase() === targetName.toLowerCase() && isSupportedAudioFile(entry.name)) {
+			if (isPathInside(realAudioDir, fullPath)) {
+				return fullPath;
+			}
 		}
 	}
 	return null;
 }
 
 module.exports = {
+	getAudioDir,
 	findAudioFile,
+	findAudioFileAsync,
 	isPathInside,
 };

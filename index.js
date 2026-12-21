@@ -1,76 +1,69 @@
-const Sentry = require('@sentry/bun');
+const {
+	initSentry,
+	captureException,
+	captureMessage,
+	closeSentry,
+} = require('./utils/sentry');
+const { flushWrites } = require('./utils/configManager');
 
-// SEC-MED-02: Configure Sentry safely via process.env.SENTRY_DSN with graceful fallback
-if (process.env.SENTRY_DSN) {
-	Sentry.init({
-		dsn: process.env.SENTRY_DSN,
-		tracesSampleRate: parseFloat(process.env.SENTRY_TRACES_SAMPLE_RATE || '0.1'),
-	});
-}
+initSentry();
 
-// Global unhandled promise rejection handler
+let isShuttingDown = false;
+
 process.on('unhandledRejection', (reason, promise) => {
 	console.error('Unhandled Rejection at:', promise, 'reason:', reason);
-	if (process.env.SENTRY_DSN) {
-		Sentry.captureException(reason);
-	}
+	captureException(reason);
 });
 
-// Global uncaught exception handler
-process.on('uncaughtException', (error) => {
+process.on('uncaughtException', async (error) => {
 	console.error('Uncaught Exception:', error);
-	if (process.env.SENTRY_DSN) {
-		Sentry.captureException(error);
+	captureException(error);
+	if (!isShuttingDown) {
+		isShuttingDown = true;
+		await closeSentry(2000);
+		process.exit(1);
 	}
 });
 
-// Process warning handler
 process.on('warning', (warning) => {
 	console.warn(`[Process Warning] ${warning.name}: ${warning.message}`);
-	if (process.env.SENTRY_DSN) {
-		Sentry.captureMessage(warning.message, {
-			level: 'warning',
-			extra: {
-				name: warning.name,
-				stack: warning.stack,
-			},
-		});
-	}
+	captureMessage(warning.message, {
+		level: 'warning',
+		extra: {
+			name: warning.name,
+			stack: warning.stack,
+		},
+	});
 });
 
-// Require the necessary discord.js classes
 const fs = require('node:fs');
 const path = require('node:path');
 const { Client, Events, GatewayIntentBits, Collection } = require('discord.js');
 const token = process.env.DISCORD_AUTH;
 
-// Set the FFMPEG_PATH environment variable to the path of the ffmpeg binary
-// This ensures that @discordjs/voice can find ffmpeg even if it's not in the system PATH
-process.env.FFMPEG_PATH = require('ffmpeg-static');
+// Set FFMPEG_PATH only when ffmpeg-static provides a valid binary path
+const ffmpegPath = require('ffmpeg-static');
+if (ffmpegPath) {
+	process.env.FFMPEG_PATH = ffmpegPath;
+}
 
-// Create a new client instance
 const client = new Client({
 	intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
+	allowedMentions: { parse: [] },
 });
 
-// Initialize global music queue collection
 client.musicQueues = new Map();
 client.musicQueue = client.musicQueues;
+client.cooldowns = new Map();
 
-// Capture client errors
 client.on(Events.Error, (error) => {
 	console.error('Discord Client Error:', error);
-	if (process.env.SENTRY_DSN) {
-		Sentry.captureException(error);
-	}
+	captureException(error);
 });
 
-// Capture client warnings
 client.on(Events.Warn, (info) => {
 	console.warn('Discord Client Warning:', info);
-	if (process.env.SENTRY_DSN) {
-		Sentry.captureMessage(info, { level: 'warning' });
-	}
+	captureMessage(info, { level: 'warning' });
 });
 
 client.commands = new Collection();
@@ -89,6 +82,7 @@ if (fs.existsSync(foldersPath)) {
 			try {
 				const command = require(filePath);
 				if ('data' in command && 'execute' in command) {
+					command.filePath = filePath;
 					client.commands.set(command.data.name, command);
 				}
 				else {
@@ -99,13 +93,12 @@ if (fs.existsSync(foldersPath)) {
 			}
 			catch (err) {
 				console.error(`Failed to load command at ${filePath}:`, err);
-				if (process.env.SENTRY_DSN) Sentry.captureException(err);
+				captureException(err);
 			}
 		}
 	}
 }
 
-// Reading event files - dynamically retrieving all event files in "events" folder
 const eventsPath = path.join(__dirname, 'events');
 if (fs.existsSync(eventsPath)) {
 	const eventFiles = fs
@@ -116,23 +109,65 @@ if (fs.existsSync(eventsPath)) {
 		const filePath = path.join(eventsPath, file);
 		try {
 			const event = require(filePath);
+			const runner = (...args) => {
+				Promise.resolve(event.execute(...args)).catch((err) => {
+					console.error(`Unhandled error in event ${event.name}:`, err);
+					captureException(err);
+				});
+			};
 			if (event.once) {
-				client.once(event.name, (...args) => event.execute(...args));
+				client.once(event.name, runner);
 			}
 			else {
-				client.on(event.name, (...args) => event.execute(...args));
+				client.on(event.name, runner);
 			}
 		}
 		catch (err) {
 			console.error(`Failed to load event at ${filePath}:`, err);
-			if (process.env.SENTRY_DSN) Sentry.captureException(err);
+			captureException(err);
 		}
 	}
 }
 
-// Log in to Discord with your client's token
+async function shutdown(signal) {
+	if (isShuttingDown) return;
+	isShuttingDown = true;
+	console.log(`Received ${signal}. Shutting down gracefully...`);
+
+	for (const queue of client.musicQueues.values()) {
+		try {
+			if (typeof queue.destroy === 'function') {
+				queue.destroy();
+			}
+		}
+		catch (err) {
+			console.error('Error destroying queue during shutdown:', err);
+		}
+	}
+
+	await flushWrites();
+
+	try {
+		client.destroy();
+	}
+	catch (err) {
+		console.error('Error destroying Discord client during shutdown:', err);
+	}
+
+	await closeSentry(2000);
+	process.exit(0);
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+
 if (token) {
-	client.login(token);
+	client.login(token).catch(async (err) => {
+		console.error('Failed to login to Discord:', err);
+		captureException(err);
+		await closeSentry(2000);
+		process.exit(1);
+	});
 }
 else {
 	console.warn('DISCORD_AUTH token is not set. Bot login skipped.');

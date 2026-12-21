@@ -1,16 +1,21 @@
-const { SlashCommandBuilder } = require('discord.js');
+const { SlashCommandBuilder, MessageFlags, InteractionContextType } = require('discord.js');
 const { getConfig, updateConfig } = require('../../utils/configManager');
 const { checkModPermission } = require('../../utils/permissions');
-const Sentry = require('@sentry/bun');
+const { validateVoiceChannel } = require('../../utils/validation');
+const { captureException } = require('../../utils/sentry');
+
+const MAX_JSON_OUTPUT_LEN = 1900;
 
 module.exports = {
 	data: new SlashCommandBuilder()
 		.setName('settings')
 		.setDescription('View or change bot settings for this server.')
+		.setContexts(InteractionContextType.Guild)
 		.addStringOption((option) =>
 			option
 				.setName('defaultplaylist')
 				.setDescription('String: the default playlist to autoplay.')
+				.setMaxLength(100)
 				.setRequired(false),
 		)
 		.addBooleanOption((option) =>
@@ -39,56 +44,61 @@ module.exports = {
 				)
 				.setRequired(false),
 		)
-		.addBooleanOption((option) =>
-			option
-				.setName('view')
-				.setDescription('boolean: whether to view the current settings.')
-				.setRequired(false),
-		)
 		.addStringOption((option) =>
 			option
 				.setName('vcid')
 				.setDescription('String: the default voice channel ID.')
+				.setMaxLength(20)
 				.setRequired(false),
 		),
 	async execute(interaction) {
+		if (!interaction.guild) {
+			return interaction.reply({
+				content: 'This command can only be used in a server.',
+				flags: MessageFlags.Ephemeral,
+			});
+		}
+
 		const guildId = interaction.guild.id;
 
-		// Check permissions if trying to change settings
 		const isTryingToChange =
-      interaction.options.getString('defaultplaylist') !== null ||
-      interaction.options.getBoolean('shuffle') !== null ||
-      interaction.options.getBoolean('repeat') !== null ||
-      interaction.options.getBoolean('autovc') !== null ||
-      interaction.options.getBoolean('autoplay') !== null ||
-      interaction.options.getString('vcid') !== null;
+			interaction.options.getString('defaultplaylist') !== null ||
+			interaction.options.getBoolean('shuffle') !== null ||
+			interaction.options.getBoolean('repeat') !== null ||
+			interaction.options.getBoolean('autovc') !== null ||
+			interaction.options.getBoolean('autoplay') !== null ||
+			interaction.options.getString('vcid') !== null;
 
 		if (isTryingToChange) {
 			if (!(await checkModPermission(interaction))) {
 				return interaction.reply({
 					content: 'You do not have permission to change bot settings. You need the designated Mod Role or Administrator permissions.',
-					ephemeral: true,
+					flags: MessageFlags.Ephemeral,
 				});
 			}
 		}
 
-		// Get settings from interaction options
+		const requestedVcId = interaction.options.getString('vcid');
+		if (requestedVcId !== null) {
+			const vcCheck = validateVoiceChannel(interaction.guild, requestedVcId, interaction.member);
+			if (!vcCheck.valid) {
+				return interaction.reply({
+					content: vcCheck.error,
+					flags: MessageFlags.Ephemeral,
+				});
+			}
+		}
+
 		const newSettings = {
 			defaultPlaylist: interaction.options.getString('defaultplaylist'),
 			shuffle: interaction.options.getBoolean('shuffle'),
 			repeat: interaction.options.getBoolean('repeat'),
 			autoVC: interaction.options.getBoolean('autovc'),
 			autoPlay: interaction.options.getBoolean('autoplay'),
-			vcId: interaction.options.getString('vcid'),
+			vcId: requestedVcId,
 		};
 
-		let changed = false;
-		for (const value of Object.values(newSettings)) {
-			if (value !== null) {
-				changed = true;
-				break;
-			}
-		}
+		const changed = Object.values(newSettings).some((value) => value !== null);
 
 		try {
 			if (changed) {
@@ -109,7 +119,10 @@ module.exports = {
 
 			const config = await getConfig();
 			const currentSettings = config[guildId]?.settings || {};
-			const settingsJson = JSON.stringify(currentSettings, null, 2);
+			let settingsJson = JSON.stringify(currentSettings, null, 2).replace(/```/g, '\'\'\'');
+			if (settingsJson.length > MAX_JSON_OUTPUT_LEN) {
+				settingsJson = settingsJson.slice(0, MAX_JSON_OUTPUT_LEN - 3) + '...';
+			}
 			const responseMessage = changed
 				? `Server settings updated:\n\`\`\`json\n${settingsJson}\n\`\`\``
 				: `Current server settings:\n\`\`\`json\n${settingsJson}\n\`\`\``;
@@ -117,14 +130,18 @@ module.exports = {
 			await interaction.reply(responseMessage);
 		}
 		catch (err) {
-			if (Sentry && typeof Sentry.captureException === 'function') {
-				Sentry.captureException(err);
-			}
+			captureException(err);
 			console.error('[settings.js] Error handling settings:', err);
-			await interaction.reply({
+			const payload = {
 				content: 'Error handling settings.',
-				ephemeral: true,
-			});
+				flags: MessageFlags.Ephemeral,
+			};
+			if (interaction.replied || interaction.deferred) {
+				await interaction.followUp(payload).catch((e) => console.error(e));
+			}
+			else {
+				await interaction.reply(payload).catch((e) => console.error(e));
+			}
 		}
 	},
 };

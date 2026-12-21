@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 const path = require('node:path');
 const { transcodeDirectory } = require('../utils/transcode');
+const { validateBitrate } = require('../utils/validation');
 
 /**
  * CLI wrapper for the transcoding utility.
@@ -19,6 +20,11 @@ async function run() {
 	const input = args[0] || 'audio';
 	const output = args[1] || 'transcoded';
 	const bitrate = args[2] || '128k';
+
+	if (!validateBitrate(bitrate)) {
+		console.error(`Invalid bitrate "${bitrate}". Expected format like "96k" or "128k".`);
+		process.exit(1);
+	}
 
 	console.log('Starting pre-transcoding...');
 	console.log(`Input Directory:  ${path.resolve(input)}`);
@@ -61,7 +67,7 @@ async function run() {
 	}
 }
 
-if (require.main === module || !module.parent) {
+if (require.main === module) {
 	run().catch((err) => {
 		console.error('Unhandled execution error:', err);
 		process.exit(1);

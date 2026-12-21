@@ -1,29 +1,43 @@
 const { describe, test, expect, beforeAll, afterAll, beforeEach } = require('bun:test');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
-const { getConfig, updateConfig, saveConfig, getGuildSettings } = require('../utils/configManager');
+const {
+	getConfig,
+	updateConfig,
+	saveConfig,
+	getGuildSettings,
+	_resetCacheForTesting,
+} = require('../utils/configManager');
 
 describe('Concurrency & State Verification: AtomicConfigManager', () => {
-	const configPath = path.resolve(__dirname, '../guild_settings.json');
-	let originalConfigContent = null;
+	let tempDir;
+	let tempConfigPath;
+	let originalEnvPath;
 
 	beforeAll(() => {
-		if (fs.existsSync(configPath)) {
-			originalConfigContent = fs.readFileSync(configPath, 'utf8');
-		}
+		originalEnvPath = process.env.GUILD_SETTINGS_PATH;
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'comfibeats-config-test-'));
+		tempConfigPath = path.join(tempDir, 'guild_settings.json');
+		process.env.GUILD_SETTINGS_PATH = tempConfigPath;
+		_resetCacheForTesting();
 	});
 
 	afterAll(() => {
-		if (originalConfigContent !== null) {
-			fs.writeFileSync(configPath, originalConfigContent, 'utf8');
+		if (originalEnvPath === undefined) {
+			delete process.env.GUILD_SETTINGS_PATH;
 		}
-		else if (fs.existsSync(configPath)) {
-			fs.unlinkSync(configPath);
+		else {
+			process.env.GUILD_SETTINGS_PATH = originalEnvPath;
+		}
+		_resetCacheForTesting();
+		if (tempDir && fs.existsSync(tempDir)) {
+			fs.rmSync(tempDir, { recursive: true, force: true });
 		}
 	});
 
 	beforeEach(async () => {
-		// Reset config file to an empty object before each test
+		_resetCacheForTesting();
 		await saveConfig({});
 	});
 
@@ -58,8 +72,7 @@ describe('Concurrency & State Verification: AtomicConfigManager', () => {
 			expect(finalConfig[guildId].settings.defaultPlaylist).toBe(`playlist_${i}`);
 		}
 
-		// Verify on-disk persistence
-		const diskRaw = fs.readFileSync(configPath, 'utf8');
+		const diskRaw = fs.readFileSync(tempConfigPath, 'utf8');
 		const diskParsed = JSON.parse(diskRaw);
 		expect(Object.keys(diskParsed).length).toBe(CONCURRENT_COUNT);
 	});
@@ -90,12 +103,10 @@ describe('Concurrency & State Verification: AtomicConfigManager', () => {
 	test('CONC-CRIT-01: Mutex resilience ensures failing mutators do not poison subsequent queue tasks', async () => {
 		const targetGuild = 'poison_test_guild';
 
-		// Step 1: Successful initial update
 		await updateConfig((draft) => {
 			draft[targetGuild] = { settings: { status: 'initial' } };
 		});
 
-		// Step 2: Failed update that throws
 		let caughtError = null;
 		try {
 			await updateConfig(() => {
@@ -109,11 +120,9 @@ describe('Concurrency & State Verification: AtomicConfigManager', () => {
 		expect(caughtError).toBeDefined();
 		expect(caughtError.message).toBe('Simulated mutator fatal exception');
 
-		// Step 3: Verify draft was not committed to cache or disk
 		const afterFailed = await getConfig();
 		expect(afterFailed[targetGuild].settings.status).toBe('initial');
 
-		// Step 4: Subsequent concurrent updates must execute cleanly without deadlock or error
 		const nextPromises = [];
 		for (let i = 1; i <= 10; i++) {
 			nextPromises.push(
@@ -137,12 +146,40 @@ describe('Concurrency & State Verification: AtomicConfigManager', () => {
 			draft.atomic_test = { timestamp: Date.now() };
 		});
 
-		const dirFiles = fs.readdirSync(path.resolve(__dirname, '..'));
-		const orphanTmpFiles = dirFiles.filter((f) => f.startsWith('guild_settings.json.tmp.'));
+		const dirFiles = fs.readdirSync(tempDir);
+		const orphanTmpFiles = dirFiles.filter((f) => f.includes('.tmp.'));
 		expect(orphanTmpFiles.length).toBe(0);
 
-		const fileContent = fs.readFileSync(configPath, 'utf8');
+		const fileContent = fs.readFileSync(tempConfigPath, 'utf8');
 		expect(() => JSON.parse(fileContent)).not.toThrow();
+	});
+
+	test('cold-start concurrent getConfig() and updateConfig() never lose updates', async () => {
+		fs.writeFileSync(tempConfigPath, JSON.stringify({ initial: { settings: { v: 1 } } }), 'utf8');
+		_resetCacheForTesting();
+
+		const readPromise = getConfig();
+		const writePromise = updateConfig((draft) => {
+			draft.added = { settings: { v: 2 } };
+		});
+
+		await Promise.all([readPromise, writePromise]);
+
+		const finalConfig = await getConfig();
+		expect(finalConfig.initial.settings.v).toBe(1);
+		expect(finalConfig.added.settings.v).toBe(2);
+	});
+
+	test('strips prototype pollution keys when loading or saving config', async () => {
+		const raw = '{"safe": {"settings": {"ok": true}}, "__proto__": {"polluted": true}, "constructor": {"x": 1}}';
+		fs.writeFileSync(tempConfigPath, raw, 'utf8');
+		_resetCacheForTesting();
+
+		const loaded = await getConfig();
+		expect(loaded.safe.settings.ok).toBe(true);
+		expect(({}).polluted).toBeUndefined();
+		expect(Object.prototype.hasOwnProperty.call(loaded, '__proto__')).toBe(false);
+		expect(Object.prototype.hasOwnProperty.call(loaded, 'constructor')).toBe(false);
 	});
 
 	test('getConfig() returns a deep clone that cannot mutate in-memory cache', async () => {

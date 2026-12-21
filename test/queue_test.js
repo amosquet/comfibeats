@@ -1,14 +1,44 @@
-const { describe, test, expect, beforeEach, afterEach } = require('bun:test');
-const { AudioPlayerStatus } = require('@discordjs/voice');
+const { describe, test, expect, beforeEach, afterEach, beforeAll, afterAll } = require('bun:test');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { AudioPlayerStatus, VoiceConnectionStatus } = require('@discordjs/voice');
 const { GuildQueue } = require('../structures/GuildQueue');
+const { saveConfig, _resetCacheForTesting } = require('../utils/configManager');
 
 describe('Voice Lifecycle & State Machine Verification: GuildQueue', () => {
+	let tempDir;
+	let originalEnvPath;
 	let mockGuild;
 	let mockVoiceChannel;
 	let mockTextChannel;
 	let queue;
 
-	beforeEach(() => {
+	beforeAll(() => {
+		originalEnvPath = process.env.GUILD_SETTINGS_PATH;
+		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'comfibeats-queue-test-'));
+		process.env.GUILD_SETTINGS_PATH = path.join(tempDir, 'guild_settings.json');
+		_resetCacheForTesting();
+	});
+
+	afterAll(() => {
+		if (originalEnvPath === undefined) {
+			delete process.env.GUILD_SETTINGS_PATH;
+		}
+		else {
+			process.env.GUILD_SETTINGS_PATH = originalEnvPath;
+		}
+		_resetCacheForTesting();
+		if (tempDir && fs.existsSync(tempDir)) {
+			fs.rmSync(tempDir, { recursive: true, force: true });
+		}
+	});
+
+	beforeEach(async () => {
+		_resetCacheForTesting();
+		await saveConfig({});
+
+		const sharedMap = new Map();
 		mockGuild = {
 			id: `guild_test_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
 			name: 'Test Audio Guild',
@@ -19,8 +49,8 @@ describe('Voice Lifecycle & State Machine Verification: GuildQueue', () => {
 				},
 			}),
 			client: {
-				musicQueues: new Map(),
-				musicQueue: new Map(),
+				musicQueues: sharedMap,
+				musicQueue: sharedMap,
 			},
 		};
 
@@ -68,7 +98,6 @@ describe('Voice Lifecycle & State Machine Verification: GuildQueue', () => {
 			queue.setPlaylist(songs, true, false);
 
 			expect(queue.songs.length).toBe(50);
-			// Array content must be preserved
 			expect(new Set(queue.songs).size).toBe(50);
 		});
 
@@ -83,37 +112,76 @@ describe('Voice Lifecycle & State Machine Verification: GuildQueue', () => {
 			expect(queue.songs.length).toBe(5);
 			expect(new Set(queue.songs).size).toBe(5);
 		});
+
+		test('shuffle does not inject undefined when index is out of bounds', () => {
+			queue.setPlaylist(['a.mp3', 'b.mp3', 'c.mp3']);
+			queue.index = queue.songs.length;
+
+			queue.shuffle();
+
+			expect(queue.index).toBe(0);
+			expect(queue.songs.length).toBe(3);
+			expect(queue.songs.every((s) => typeof s === 'string')).toBe(true);
+		});
 	});
 
 	describe('VOICE-HIGH-04 & Circuit Breaker: Consecutive Error Halting', () => {
 		test('increments consecutiveErrors on player error and halts playback after 3 failures', () => {
 			expect(queue.consecutiveErrors).toBe(0);
 
-			// First error
 			queue.player.emit('error', new Error('Decode error 1'));
 			expect(queue.consecutiveErrors).toBe(1);
 			expect(queue.idleTimer).toBeNull();
 
-			// Second error
 			queue.player.emit('error', new Error('Decode error 2'));
 			expect(queue.consecutiveErrors).toBe(2);
 			expect(queue.idleTimer).toBeNull();
 
-			// Third error: Circuit breaker trips!
 			queue.player.emit('error', new Error('Decode error 3'));
 			expect(queue.consecutiveErrors).toBe(3);
 			expect(queue.idleTimer).not.toBeNull();
 		});
 
-		test('resets consecutiveErrors to 0 and clears idle timer on AudioPlayerStatus.Playing', () => {
+		test('trips circuit breaker on 3 immediate Buffering -> Idle failures without error event', async () => {
+			queue.setPlaylist(['missing_a.mp3', 'missing_b.mp3', 'missing_c.mp3']);
+			queue.hasPlayedCurrentTrack = false;
+
+			await queue.handleIdle({ status: AudioPlayerStatus.Buffering });
+			expect(queue.consecutiveErrors).toBe(1);
+			await queue.handleIdle({ status: AudioPlayerStatus.Buffering });
+			expect(queue.consecutiveErrors).toBe(2);
+			await queue.handleIdle({ status: AudioPlayerStatus.Buffering });
+			expect(queue.consecutiveErrors).toBe(3);
+			expect(queue.idleTimer).not.toBeNull();
+		});
+
+		test('resets consecutiveErrors to 0 and clears idleTimer (but NOT emptyChannelTimer) on Playing', () => {
 			queue.consecutiveErrors = 2;
 			queue.startIdleTimer(60000);
-			expect(queue.idleTimer).not.toBeNull();
+			queue.startEmptyChannelTimer(60000);
 
 			queue.player.emit(AudioPlayerStatus.Playing);
 
 			expect(queue.consecutiveErrors).toBe(0);
 			expect(queue.idleTimer).toBeNull();
+			expect(queue.emptyChannelTimer).not.toBeNull();
+		});
+	});
+
+	describe('Playlist repeat setting', () => {
+		test('stops at end of playlist and starts idle timer when repeat is false', async () => {
+			await saveConfig({
+				[mockGuild.id]: {
+					settings: { repeat: false, shuffle: false },
+				},
+			});
+
+			queue.setPlaylist(['only_song.mp3'], false, false);
+			queue.index = 0;
+			queue.hasPlayedCurrentTrack = true;
+
+			await queue.handleIdle({ status: AudioPlayerStatus.Playing });
+			expect(queue.idleTimer).not.toBeNull();
 		});
 	});
 
@@ -122,7 +190,6 @@ describe('Voice Lifecycle & State Machine Verification: GuildQueue', () => {
 			queue.setPlaylist(['song1.mp3', 'song2.mp3', 'song3.mp3']);
 			queue.index = 0;
 
-			// Emit error - listener increments counter and does NOT increment queue.index
 			queue.player.emit('error', new Error('Stream decode fault'));
 
 			expect(queue.index).toBe(0);
@@ -130,22 +197,19 @@ describe('Voice Lifecycle & State Machine Verification: GuildQueue', () => {
 	});
 
 	describe('VOICE-HIGH-02: Synchronous Call Stack Overflow Prevention', () => {
-		test('play() iterates through missing/unplayable tracks iteratively without recursion stack overflow', async () => {
-			// Generate playlist with 100 non-existent tracks
+		test('play() iterates through missing/unplayable tracks iteratively and returns false', async () => {
 			const missingSongs = Array.from({ length: 100 }, (_, i) => `ghost_track_${i}.mp3`);
 			queue.setPlaylist(missingSongs);
 
-			// Should execute iteratively without "Maximum call stack size exceeded"
-			await queue.play();
+			const started = await queue.play();
 
-			// Verify idle timer was triggered after playlist exhaustion
+			expect(started).toBe(false);
 			expect(queue.idleTimer).not.toBeNull();
 		});
 	});
 
 	describe('VOICE-MED-01: Inactivity Idle Timeout', () => {
 		test('startIdleTimer triggers clean queue destruction upon timeout expiry', async () => {
-			// 50ms short timeout for test
 			queue.startIdleTimer(50);
 
 			expect(queue.isDestroyed).toBe(false);
@@ -162,13 +226,23 @@ describe('Voice Lifecycle & State Machine Verification: GuildQueue', () => {
 			expect(queue.idleTimer).toBeNull();
 			await new Promise((resolve) => setTimeout(resolve, 80));
 
-			// Should NOT be destroyed because timer was cancelled
 			expect(queue.isDestroyed).toBe(false);
 		});
 	});
 
-	describe('VOICE-HIGH-03 & VOICE-MED-02: Clean Teardown and Memory Leak Prevention', () => {
-		test('stop() removes all player listeners, halts audio, and destroys queue', () => {
+	describe('VOICE-HIGH-03 & Connection Reuse Teardown', () => {
+		test('destroy({ destroyConnection: false }) preserves VoiceConnection for same-channel reuse', () => {
+			const conn = queue.connection;
+			queue.destroy({ destroyConnection: false });
+
+			expect(queue.isDestroyed).toBe(true);
+			expect(conn.state.status).not.toBe(VoiceConnectionStatus.Destroyed);
+			expect(mockGuild.client.musicQueues.has(mockGuild.id)).toBe(false);
+
+			conn.destroy();
+		});
+
+		test('stop() removes player listeners, halts audio, and destroys queue', () => {
 			queue.setPlaylist(['track1.mp3', 'track2.mp3']);
 			queue.stop();
 
@@ -183,7 +257,6 @@ describe('Voice Lifecycle & State Machine Verification: GuildQueue', () => {
 			queue.destroy();
 			expect(queue.isDestroyed).toBe(true);
 
-			// Second call should not throw or error
 			expect(() => queue.destroy()).not.toThrow();
 			expect(queue.isDestroyed).toBe(true);
 		});

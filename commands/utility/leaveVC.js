@@ -1,23 +1,34 @@
-const { SlashCommandBuilder } = require('discord.js');
-const { getVoiceConnection } = require('@discordjs/voice');
+const { SlashCommandBuilder, MessageFlags, InteractionContextType } = require('discord.js');
+const { getVoiceConnection, VoiceConnectionStatus } = require('@discordjs/voice');
 const { checkModPermission } = require('../../utils/permissions');
 
 module.exports = {
 	data: new SlashCommandBuilder()
 		.setName('leavevc')
-		.setDescription('Leaves the vc the bot is currently in.'),
+		.setDescription('Leaves the vc the bot is currently in.')
+		.setContexts(InteractionContextType.Guild),
 	async execute(interaction) {
+		if (!interaction.guild) {
+			return interaction.reply({
+				content: 'This command can only be used in a server.',
+				flags: MessageFlags.Ephemeral,
+			});
+		}
+
 		if (!(await checkModPermission(interaction))) {
 			return interaction.reply({
 				content: 'You do not have permission to use this command.',
-				ephemeral: true,
+				flags: MessageFlags.Ephemeral,
 			});
 		}
 
 		const guildId = interaction.guild.id;
+		const queue =
+			interaction.client.musicQueues?.get(guildId) ||
+			interaction.client.musicQueue?.get(guildId);
+		const existingConnection = getVoiceConnection(guildId);
+		const channelId = queue?.voiceChannel?.id || existingConnection?.joinConfig?.channelId || null;
 
-		// Clean up GuildQueue and clear musicQueue entry
-		const queue = interaction.client.musicQueue?.get(guildId);
 		if (queue) {
 			if (typeof queue.destroy === 'function') {
 				queue.destroy();
@@ -27,19 +38,25 @@ module.exports = {
 					queue.player.removeAllListeners();
 					queue.player.stop(true);
 				}
-				interaction.client.musicQueue.delete(guildId);
+				interaction.client.musicQueues?.delete(guildId);
+				interaction.client.musicQueue?.delete(guildId);
 			}
 		}
 
-		const connection = getVoiceConnection(guildId);
-		if (connection) {
-			const channelId = connection.joinConfig.channelId;
+		const remainingConnection = getVoiceConnection(guildId);
+		if (
+			remainingConnection &&
+			remainingConnection.state?.status !== VoiceConnectionStatus.Destroyed
+		) {
 			try {
-				connection.destroy();
+				remainingConnection.destroy();
 			}
 			catch (err) {
 				console.error('[leaveVC.js] Error destroying connection:', err);
 			}
+		}
+
+		if (channelId) {
 			await interaction.reply(`Left voice channel <#${channelId}>.`);
 			return;
 		}
@@ -51,7 +68,7 @@ module.exports = {
 
 		await interaction.reply({
 			content: 'Bot is not currently in a voice channel.',
-			ephemeral: true,
+			flags: MessageFlags.Ephemeral,
 		});
 	},
 };
