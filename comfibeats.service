@@ -4,30 +4,15 @@ After=network.target
 
 [Service]
 Type=simple
-User=comfibeats
-Group=comfibeats
-WorkingDirectory=/opt/comfibeats
-Environment="PATH=/usr/local/bin:/usr/bin:/bin"
-Environment="GUILD_SETTINGS_PATH=/opt/comfibeats/data/guild_settings.json"
-ExecStart=/usr/local/bin/bun index.js
+User=__SERVICE_USER__
+Group=__SERVICE_GROUP__
+WorkingDirectory=__APP_DIR__
+Environment="PATH=__BUN_DIR__:/usr/local/bin:/usr/bin:/bin"
+ExecStart=__BUN_BIN__ index.js
 Restart=always
 RestartSec=5
-EnvironmentFile=/opt/comfibeats/.env
+EnvironmentFile=__APP_DIR__/.env
 UMask=0027
-
-# Security Sandboxing
-ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=/opt/comfibeats/playlists /opt/comfibeats/audio /opt/comfibeats/data
-NoNewPrivileges=true
-PrivateTmp=true
-PrivateDevices=true
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectKernelLogs=true
-ProtectControlGroups=true
-RestrictRealtime=true
-CapabilityBoundingSet=
 
 [Install]
 WantedBy=multi-user.target
