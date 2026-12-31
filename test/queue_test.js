@@ -2,9 +2,10 @@ const { describe, test, expect, beforeEach, afterEach, beforeAll, afterAll } = r
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { AudioPlayerStatus, VoiceConnectionStatus } = require('@discordjs/voice');
+const { AudioPlayerStatus, VoiceConnectionStatus, VoiceConnectionDisconnectReason } = require('@discordjs/voice');
 const { GuildQueue } = require('../structures/GuildQueue');
 const { saveConfig, _resetCacheForTesting } = require('../utils/configManager');
+const { attachSafeVoiceListeners } = require('../utils/voice');
 
 describe('Voice Lifecycle & State Machine Verification: GuildQueue', () => {
 	let tempDir;
@@ -259,6 +260,189 @@ describe('Voice Lifecycle & State Machine Verification: GuildQueue', () => {
 
 			expect(() => queue.destroy()).not.toThrow();
 			expect(queue.isDestroyed).toBe(true);
+		});
+	});
+
+	describe('Reconnect Resilience, Wake, Playback Resume & Error Throttling', () => {
+		test('handleDisconnect retries through AdapterUnavailable until gateway recovers and reaches Ready', async () => {
+			let allowSend = false;
+			let sendAttempts = 0;
+			const sharedMap = new Map();
+			const reconnectGuild = {
+				id: `guild_reconnect_${Date.now()}`,
+				name: 'Reconnect Guild',
+				voiceAdapterCreator: () => ({
+					sendPayload: () => {
+						sendAttempts++;
+						return allowSend;
+					},
+					destroy: () => {
+						// Mock destroy
+					},
+				}),
+				client: {
+					musicQueues: sharedMap,
+					musicQueue: sharedMap,
+				},
+			};
+
+			const rq = new GuildQueue(reconnectGuild, mockTextChannel, mockVoiceChannel);
+			rq.reconnectInitialWaitMs = 20;
+			rq.reconnectBaseDelayMs = 25;
+			rq.reconnectMaxDelayMs = 50;
+			rq.reconnectReadyTimeoutMs = 200;
+			rq.maxReconnectAttempts = 5;
+
+			try {
+				rq.connection.state = {
+					...rq.connection.state,
+					status: VoiceConnectionStatus.Disconnected,
+					reason: VoiceConnectionDisconnectReason.WebSocketClose,
+					closeCode: 4000,
+				};
+
+				const disconnectPromise = rq.handleDisconnect(
+					{ status: VoiceConnectionStatus.Ready },
+					{ status: VoiceConnectionStatus.Disconnected, reason: VoiceConnectionDisconnectReason.WebSocketClose, closeCode: 4000 },
+				);
+
+				await new Promise((resolve) => setTimeout(resolve, 60));
+				expect(rq.isDestroyed).toBe(false);
+				expect(rq.isReconnecting).toBe(true);
+				expect(sendAttempts).toBeGreaterThanOrEqual(2);
+
+				allowSend = true;
+				const origRejoin = rq.connection.rejoin.bind(rq.connection);
+				rq.connection.rejoin = () => {
+					const ok = origRejoin();
+					if (ok) {
+						setTimeout(() => {
+							if (!rq.isDestroyed) {
+								rq.connection.state = {
+									...rq.connection.state,
+									status: VoiceConnectionStatus.Ready,
+								};
+							}
+						}, 10);
+					}
+					return ok;
+				};
+				rq.wakeReconnect();
+
+				await disconnectPromise;
+
+				expect(rq.isDestroyed).toBe(false);
+				expect(rq.isReconnecting).toBe(false);
+				expect(rq.connection.state.status).toBe(VoiceConnectionStatus.Ready);
+			}
+			finally {
+				if (!rq.isDestroyed) rq.destroy();
+			}
+		});
+
+		test('handleDisconnect aborts cleanly and destroys when VoiceConnection is Destroyed', async () => {
+			await saveConfig({
+				[mockGuild.id]: {
+					settings: { autoVC: true },
+				},
+			});
+
+			queue.reconnectInitialWaitMs = 15;
+			queue.reconnectBaseDelayMs = 20;
+			queue.reconnectReadyTimeoutMs = 50;
+
+			queue.connection.state = {
+				status: VoiceConnectionStatus.Destroyed,
+			};
+
+			await queue.handleDisconnect(
+				{ status: VoiceConnectionStatus.Ready },
+				{ status: VoiceConnectionStatus.Disconnected, reason: VoiceConnectionDisconnectReason.WebSocketClose, closeCode: 4000 },
+			);
+
+			expect(queue.isReconnecting).toBe(false);
+			expect(queue.isDestroyed).toBe(true);
+		});
+
+		test('wakeReconnect immediately wakes an in-flight reconnect backoff timer', async () => {
+			const start = Date.now();
+			const sleepPromise = queue.sleepReconnect(10000);
+			setTimeout(() => queue.wakeReconnect(), 20);
+			await sleepPromise;
+			const elapsed = Date.now() - start;
+
+			expect(elapsed).toBeLessThan(1000);
+			expect(queue.reconnectTimer).toBeNull();
+		});
+
+		test('handleIdle while reconnecting sets pendingPlayOnReady and resumes playback on Ready', async () => {
+			queue.setPlaylist(['track_1.mp3', 'track_2.mp3'], false, false);
+			queue.index = 0;
+			queue.hasPlayedCurrentTrack = true;
+			queue.isReconnecting = true;
+
+			let playCalls = 0;
+			queue.play = async () => {
+				playCalls++;
+				return true;
+			};
+
+			await queue.handleIdle({ status: AudioPlayerStatus.Playing });
+			expect(queue.index).toBe(1);
+			expect(queue.pendingPlayOnReady).toBe(true);
+			expect(playCalls).toBe(0);
+
+			queue.isReconnecting = false;
+			queue.connection.emit(VoiceConnectionStatus.Ready, {}, { status: VoiceConnectionStatus.Ready });
+			await new Promise((resolve) => setTimeout(resolve, 10));
+
+			expect(queue.pendingPlayOnReady).toBe(false);
+			expect(playCalls).toBe(1);
+		});
+
+		test('detachSafeVoiceListeners removes safe error listener when GuildQueue takes over a reused connection', () => {
+			const conn = queue.connection;
+			queue.destroy({ destroyConnection: false });
+
+			attachSafeVoiceListeners(conn, mockGuild.id);
+			expect(conn.listenerCount('error')).toBe(1);
+
+			const reusedQueue = new GuildQueue(mockGuild, mockTextChannel, mockVoiceChannel);
+			try {
+				expect(reusedQueue.connection).toBe(conn);
+				expect(conn.listenerCount('error')).toBe(1);
+			}
+			finally {
+				reusedQueue.destroy();
+			}
+		});
+
+		test('_onConnError throttles duplicate identical error messages within throttle window', () => {
+			queue.errorThrottleWindowMs = 10000;
+			const originalConsoleError = console.error;
+			const logged = [];
+			console.error = (...args) => {
+				logged.push(args.join(' '));
+			};
+
+			try {
+				const err = new Error('EHOSTUNREACH: host is unreachable, recv');
+				queue.connection.emit('error', err);
+				queue.connection.emit('error', err);
+				queue.connection.emit('error', err);
+				queue.connection.emit('error', err);
+
+				expect(logged.length).toBe(1);
+				expect(queue.suppressedConnErrors).toBe(3);
+
+				queue.connection.emit(VoiceConnectionStatus.Ready, {}, { status: VoiceConnectionStatus.Ready });
+				expect(logged.length).toBe(2);
+				expect(logged[1]).toContain('Suppressed 3 repeated VoiceConnection errors');
+				expect(queue.suppressedConnErrors).toBe(0);
+			}
+			finally {
+				console.error = originalConsoleError;
+			}
 		});
 	});
 });

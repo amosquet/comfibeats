@@ -6,6 +6,7 @@ const { getConfig } = require('../../utils/configManager');
 const { resolvePlaylistFile, sanitizeBackticks } = require('../../utils/validation');
 const { checkVoiceProximity } = require('../../utils/permissions');
 const { attachSafeVoiceListeners } = require('../../utils/voice');
+const { clearGuildManuallyStopped } = require('../../utils/autoJoin');
 const { GuildQueue } = require('../../structures/GuildQueue');
 const { captureException } = require('../../utils/sentry');
 
@@ -122,6 +123,7 @@ async function startMusicPlayback(
 	const guild = interaction.guild;
 	const guildId = guild.id;
 	const client = interaction.client;
+	clearGuildManuallyStopped(client, guildId);
 
 	// Always preserve the VoiceConnection across handoff so GuildQueue can reuse or move it without a disconnect/rejoin race
 	const existingQueue =

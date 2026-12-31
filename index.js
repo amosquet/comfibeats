@@ -5,6 +5,7 @@ const {
 	closeSentry,
 } = require('./utils/sentry');
 const { flushWrites } = require('./utils/configManager');
+const { handleShardRecovered } = require('./utils/autoJoin');
 
 initSentry();
 
@@ -64,6 +65,20 @@ client.on(Events.Error, (error) => {
 client.on(Events.Warn, (info) => {
 	console.warn('Discord Client Warning:', info);
 	captureMessage(info, { level: 'warning' });
+});
+
+client.on(Events.ShardResume, (shardId) => {
+	handleShardRecovered(client, shardId, 'ShardResume').catch((err) => {
+		console.error('Unhandled error in ShardResume recovery:', err);
+		captureException(err);
+	});
+});
+
+client.on(Events.ShardReady, (shardId) => {
+	handleShardRecovered(client, shardId, 'ShardReady').catch((err) => {
+		console.error('Unhandled error in ShardReady recovery:', err);
+		captureException(err);
+	});
 });
 
 client.commands = new Collection();

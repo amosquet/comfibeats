@@ -9,6 +9,7 @@ const { checkModPermission } = require('../../utils/permissions');
 const { resolvePlaylistFile, validateVoiceChannel, sanitizeBackticks } = require('../../utils/validation');
 const { scanAudioFilesAsync } = require('../../utils/fileSearch');
 const { attachSafeVoiceListeners } = require('../../utils/voice');
+const { clearGuildManuallyStopped } = require('../../utils/autoJoin');
 const { startMusicPlayback } = require('../music/playlist.js');
 
 module.exports = {
@@ -75,6 +76,7 @@ module.exports = {
 		let replyMessage = `Auto-join has been turned **${newAutoVC ? 'ON' : 'OFF'}**.`;
 
 		if (newAutoVC) {
+			clearGuildManuallyStopped(interaction.client, guildId);
 			if (targetChannelId) {
 				const vcCheck = validateVoiceChannel(interaction.guild, targetChannelId, interaction.member);
 				if (!vcCheck.valid) {

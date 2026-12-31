@@ -11,6 +11,7 @@ const {
 const { captureException } = require('../utils/sentry');
 const { findAudioFileAsync } = require('../utils/fileSearch');
 const { getConfig } = require('../utils/configManager');
+const { detachSafeVoiceListeners } = require('../utils/voice');
 
 class GuildQueue {
 	constructor(guild, textChannel, voiceChannel) {
@@ -28,7 +29,17 @@ class GuildQueue {
 		this.reconnectTimer = null;
 		this.reconnectTimerResolve = null;
 		this.isReconnecting = false;
+		this.pendingPlayOnReady = false;
 		this.readyTimeoutMs = 15000;
+		this.reconnectInitialWaitMs = 5000;
+		this.reconnectBaseDelayMs = 2000;
+		this.reconnectMaxDelayMs = 30000;
+		this.reconnectReadyTimeoutMs = 10000;
+		this.maxReconnectAttempts = 8;
+		this.lastConnErrorMessage = null;
+		this.lastConnErrorTime = 0;
+		this.suppressedConnErrors = 0;
+		this.errorThrottleWindowMs = 10000;
 
 		this.player = createAudioPlayer();
 
@@ -73,8 +84,47 @@ class GuildQueue {
 			// Note: Do NOT manually advance queue here; @discordjs/voice emits Idle after error.
 		};
 		this._onConnError = (error) => {
+			const message = error?.message || String(error);
+			const now = Date.now();
+			if (
+				message === this.lastConnErrorMessage &&
+				now - this.lastConnErrorTime < this.errorThrottleWindowMs
+			) {
+				this.suppressedConnErrors++;
+				return;
+			}
+			if (this.suppressedConnErrors > 0) {
+				console.error(
+					`[GuildQueue ${this.guild.id}] Suppressed ${this.suppressedConnErrors} repeated VoiceConnection errors (${this.lastConnErrorMessage}).`,
+				);
+				this.suppressedConnErrors = 0;
+			}
+			this.lastConnErrorMessage = message;
+			this.lastConnErrorTime = now;
 			captureException(error);
-			console.error(`[GuildQueue ${this.guild.id}] VoiceConnection Error:`, error.message);
+			console.error(`[GuildQueue ${this.guild.id}] VoiceConnection Error:`, message);
+		};
+		this._onConnReady = () => {
+			if (this.suppressedConnErrors > 0) {
+				console.error(
+					`[GuildQueue ${this.guild.id}] Suppressed ${this.suppressedConnErrors} repeated VoiceConnection errors (${this.lastConnErrorMessage}).`,
+				);
+				this.suppressedConnErrors = 0;
+				this.lastConnErrorMessage = null;
+			}
+			if (
+				this.pendingPlayOnReady &&
+				!this.isDestroyed &&
+				this.songs.length > 0 &&
+				this.consecutiveErrors < 3 &&
+				this.player.state?.status === AudioPlayerStatus.Idle
+			) {
+				this.pendingPlayOnReady = false;
+				this.play().catch((err) => {
+					captureException(err);
+					console.error(`[GuildQueue ${this.guild.id}] Unhandled error resuming playback on Ready:`, err);
+				});
+			}
 		};
 		this._onConnDisconnected = (oldState, newState) => {
 			this.handleDisconnect(oldState, newState).catch((err) => {
@@ -83,6 +133,7 @@ class GuildQueue {
 			});
 		};
 
+		detachSafeVoiceListeners(this.connection);
 		this.setupListeners();
 
 		if (guild?.client) {
@@ -97,6 +148,7 @@ class GuildQueue {
 		this.player.on('error', this._onPlayerError);
 
 		this.connection.on('error', this._onConnError);
+		this.connection.on(VoiceConnectionStatus.Ready, this._onConnReady);
 		this.connection.on(VoiceConnectionStatus.Disconnected, this._onConnDisconnected);
 	}
 
@@ -123,6 +175,10 @@ class GuildQueue {
 		}
 	}
 
+	wakeReconnect() {
+		this.clearReconnectTimer();
+	}
+
 	async handleDisconnect(oldState, newState) {
 		if (this.isDestroyed) return;
 
@@ -139,8 +195,9 @@ class GuildQueue {
 		) {
 			try {
 				await Promise.race([
-					entersState(this.connection, VoiceConnectionStatus.Signalling, 5000),
-					entersState(this.connection, VoiceConnectionStatus.Connecting, 5000),
+					entersState(this.connection, VoiceConnectionStatus.Signalling, this.reconnectInitialWaitMs),
+					entersState(this.connection, VoiceConnectionStatus.Connecting, this.reconnectInitialWaitMs),
+					entersState(this.connection, VoiceConnectionStatus.Ready, this.reconnectInitialWaitMs),
 				]);
 			}
 			catch {
@@ -152,35 +209,95 @@ class GuildQueue {
 		if (this.isReconnecting) return;
 		this.isReconnecting = true;
 
+		if (this.connection.state?.status === VoiceConnectionStatus.Ready) {
+			this.isReconnecting = false;
+			return;
+		}
+
 		try {
 			await Promise.race([
-				entersState(this.connection, VoiceConnectionStatus.Signalling, 5000),
-				entersState(this.connection, VoiceConnectionStatus.Connecting, 5000),
+				entersState(this.connection, VoiceConnectionStatus.Signalling, this.reconnectInitialWaitMs),
+				entersState(this.connection, VoiceConnectionStatus.Connecting, this.reconnectInitialWaitMs),
+				entersState(this.connection, VoiceConnectionStatus.Ready, this.reconnectInitialWaitMs),
 			]);
 			this.isReconnecting = false;
 		}
 		catch {
-			for (let attempt = 1; attempt <= 5; attempt++) {
-				if (this.isDestroyed) return;
-				try {
-					console.log(`[GuildQueue ${this.guild.id}] Voice reconnect attempt ${attempt}/5...`);
-					const rejoined = this.connection.rejoin();
-					if (!rejoined) {
-						console.warn(`[GuildQueue ${this.guild.id}] connection.rejoin() returned false. Aborting reconnect.`);
-						break;
-					}
-					await entersState(this.connection, VoiceConnectionStatus.Ready, 5000);
+			let autoVCEnabled = false;
+			try {
+				const config = await getConfig();
+				autoVCEnabled = Boolean(config[this.guild.id]?.settings?.autoVC);
+			}
+			catch {
+				// Ignore config read errors during reconnect loop
+			}
+
+			for (let attempt = 1; autoVCEnabled || attempt <= this.maxReconnectAttempts; attempt++) {
+				if (this.isDestroyed) {
 					this.isReconnecting = false;
 					return;
 				}
+				if (this.connection.state?.status === VoiceConnectionStatus.Ready) {
+					this.isReconnecting = false;
+					return;
+				}
+				if (this.connection.state?.status === VoiceConnectionStatus.Destroyed) {
+					console.warn(`[GuildQueue ${this.guild.id}] VoiceConnection is Destroyed. Aborting reconnect.`);
+					break;
+				}
+
+				const backoffMs = Math.min(
+					this.reconnectMaxDelayMs,
+					this.reconnectBaseDelayMs * (2 ** Math.min(attempt - 1, 10)),
+				);
+
+				console.log(
+					`[GuildQueue ${this.guild.id}] Voice reconnect attempt ${attempt}/${autoVCEnabled ? '∞' : this.maxReconnectAttempts}...`,
+				);
+				const rejoined = this.connection.rejoin();
+				if (!rejoined) {
+					if (this.connection.state?.status === VoiceConnectionStatus.Destroyed) {
+						console.warn(
+							`[GuildQueue ${this.guild.id}] connection.rejoin() returned false because VoiceConnection is Destroyed. Aborting reconnect.`,
+						);
+						break;
+					}
+					console.warn(
+						`[GuildQueue ${this.guild.id}] connection.rejoin() returned false (adapter unavailable; waiting for gateway recovery). Retrying in ${backoffMs}ms...`,
+					);
+					if ((autoVCEnabled || attempt < this.maxReconnectAttempts) && !this.isDestroyed) {
+						await this.sleepReconnect(backoffMs);
+					}
+					continue;
+				}
+
+				try {
+					await entersState(this.connection, VoiceConnectionStatus.Ready, this.reconnectReadyTimeoutMs);
+					this.isReconnecting = false;
+					console.log(`[GuildQueue ${this.guild.id}] Voice connection recovered on attempt ${attempt}.`);
+					if (
+						this.pendingPlayOnReady &&
+						!this.isDestroyed &&
+						this.songs.length > 0 &&
+						this.consecutiveErrors < 3 &&
+						this.player.state?.status === AudioPlayerStatus.Idle
+					) {
+						this.pendingPlayOnReady = false;
+						this.play().catch((err) => {
+							captureException(err);
+							console.error(`[GuildQueue ${this.guild.id}] Unhandled error resuming playback after reconnect:`, err);
+						});
+					}
+					return;
+				}
 				catch {
-					if (attempt < 5 && !this.isDestroyed) {
-						await this.sleepReconnect(attempt * 2000);
+					if ((autoVCEnabled || attempt < this.maxReconnectAttempts) && !this.isDestroyed) {
+						await this.sleepReconnect(backoffMs);
 					}
 				}
 			}
 			this.isReconnecting = false;
-			console.warn(`[GuildQueue ${this.guild.id}] Voice reconnection failed after 5 attempts. Destroying queue.`);
+			console.warn(`[GuildQueue ${this.guild.id}] Voice reconnection failed. Destroying queue.`);
 			this.destroy();
 		}
 	}
@@ -252,6 +369,9 @@ class GuildQueue {
 					}
 					catch (readyErr) {
 						if (this.isDestroyed) return false;
+						if (this.connection.state?.status !== VoiceConnectionStatus.Destroyed) {
+							this.pendingPlayOnReady = true;
+						}
 						captureException(readyErr);
 						console.error(`[GuildQueue ${this.guild.id}] Voice connection did not become Ready within ${this.readyTimeoutMs}ms:`, readyErr.message);
 						return false;
@@ -260,6 +380,7 @@ class GuildQueue {
 				if (this.isDestroyed) return false;
 
 				try {
+					this.pendingPlayOnReady = false;
 					this.hasPlayedCurrentTrack = false;
 					const resource = createAudioResource(filePath);
 					this.player.play(resource);
@@ -304,6 +425,10 @@ class GuildQueue {
 				const config = await getConfig();
 				if (this.isDestroyed) return;
 				if (config[this.guild.id]?.settings?.repeat && this.consecutiveErrors < 3) {
+					if (this.isReconnecting || this.connection?.state?.status === VoiceConnectionStatus.Disconnected) {
+						this.pendingPlayOnReady = true;
+						return;
+					}
 					await this.play();
 					return;
 				}
@@ -337,6 +462,11 @@ class GuildQueue {
 			if (config[this.guild.id]?.settings?.shuffle) {
 				this.shuffleAll();
 			}
+		}
+
+		if (this.isReconnecting || this.connection?.state?.status === VoiceConnectionStatus.Disconnected) {
+			this.pendingPlayOnReady = true;
+			return;
 		}
 
 		await this.play();
@@ -417,6 +547,7 @@ class GuildQueue {
 				}
 			}
 			this.connection.off('error', this._onConnError);
+			this.connection.off(VoiceConnectionStatus.Ready, this._onConnReady);
 			this.connection.off(VoiceConnectionStatus.Disconnected, this._onConnDisconnected);
 		}
 

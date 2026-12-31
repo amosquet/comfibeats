@@ -1,6 +1,7 @@
 const { SlashCommandBuilder, MessageFlags, InteractionContextType } = require('discord.js');
 const { getVoiceConnection, VoiceConnectionStatus } = require('@discordjs/voice');
 const { checkVoiceProximity } = require('../../utils/permissions');
+const { markGuildManuallyStopped } = require('../../utils/autoJoin');
 
 module.exports = {
 	data: new SlashCommandBuilder()
@@ -35,6 +36,8 @@ module.exports = {
 				flags: MessageFlags.Ephemeral,
 			});
 		}
+
+		markGuildManuallyStopped(interaction.client, guildId);
 
 		if (queue) {
 			if (typeof queue.destroy === 'function') {

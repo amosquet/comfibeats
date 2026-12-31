@@ -3,8 +3,15 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { Collection, TeamMemberMembershipState, TeamMemberRole, MessageFlags } = require('discord.js');
+const { getVoiceConnection, VoiceConnectionStatus } = require('@discordjs/voice');
 const { checkBotOwner, checkVoiceProximity } = require('../utils/permissions');
 const { saveConfig, _resetCacheForTesting } = require('../utils/configManager');
+const {
+	handleShardRecovered,
+	markGuildManuallyStopped,
+	clearGuildManuallyStopped,
+} = require('../utils/autoJoin');
+const { GuildQueue } = require('../structures/GuildQueue');
 const interactionCreate = require('../events/interactionCreate');
 const voiceStateUpdate = require('../events/voiceStateUpdate');
 
@@ -245,6 +252,243 @@ describe('Permissions & Event Handlers Verification', () => {
 			await voiceStateUpdate.execute(makeState('user_1', 'bot_vc'), makeState('user_1', null));
 			expect(startCalls).toBe(0);
 			expect(clearCalls).toBe(2);
+		});
+
+		test('does NOT destroy a queue while reconnecting and calls wakeReconnect instead', async () => {
+			let destroyCalls = 0;
+			let wakeCalls = 0;
+			const reconnectingQueue = {
+				isReconnecting: true,
+				destroy() {
+					destroyCalls++;
+				},
+				wakeReconnect() {
+					wakeCalls++;
+				},
+			};
+			const musicQueues = new Map([['g_rec', reconnectingQueue]]);
+			const makeState = (channelId) => ({
+				id: 'bot_1',
+				channelId,
+				guild: {
+					id: 'g_rec',
+					name: 'Reconnect Guild',
+					members: { me: { voice: { channel: null } } },
+				},
+				client: { user: { id: 'bot_1' }, musicQueues, musicQueue: musicQueues },
+			});
+
+			await voiceStateUpdate.execute(makeState('bot_vc'), makeState(null));
+			expect(destroyCalls).toBe(0);
+			expect(wakeCalls).toBe(1);
+
+			reconnectingQueue.isReconnecting = false;
+			await voiceStateUpdate.execute(makeState('bot_vc'), makeState(null));
+			expect(destroyCalls).toBe(1);
+		});
+	});
+
+	describe('utils/autoJoin.js handleShardRecovered()', () => {
+		const createMockGuild = (guildId, channelId, shardId = 0) => {
+			const channel = {
+				id: channelId,
+				name: '24/7 Comfi',
+				isVoiceBased: () => true,
+			};
+			const channels = new Collection([[channelId, channel]]);
+			return {
+				id: guildId,
+				name: `Guild ${guildId}`,
+				shardId,
+				channels: {
+					cache: channels,
+					fetch: async (id) => channels.get(id) || null,
+				},
+				voiceAdapterCreator: () => ({
+					sendPayload: () => true,
+					destroy: () => {
+						// Mock destroy
+					},
+				}),
+			};
+		};
+
+		test('is a no-op before client.initialAutoJoinComplete is true', async () => {
+			const guildId = `g_pre_${Date.now()}`;
+			await saveConfig({
+				[guildId]: {
+					settings: { autoVC: true, autoPlay: false, vcId: 'vc_pre' },
+				},
+			});
+
+			const guild = createMockGuild(guildId, 'vc_pre', 0);
+			let wakeCalls = 0;
+			const musicQueues = new Map([
+				[guildId, {
+					guild,
+					isDestroyed: false,
+					isReconnecting: true,
+					wakeReconnect() {
+						wakeCalls++;
+					},
+				}],
+			]);
+			const client = {
+				initialAutoJoinComplete: false,
+				guilds: { cache: new Collection([[guildId, guild]]) },
+				musicQueues,
+				musicQueue: musicQueues,
+			};
+
+			await handleShardRecovered(client, 0, 'ShardReady');
+			expect(wakeCalls).toBe(0);
+			expect(getVoiceConnection(guildId)).toBeUndefined();
+		});
+
+		test('wakes reconnecting queues on the recovered shard and skips other shards', async () => {
+			const g0 = `g_s0_${Date.now()}`;
+			const g1 = `g_s1_${Date.now()}`;
+			await saveConfig({});
+
+			let wake0 = 0;
+			let wake1 = 0;
+			const q0 = {
+				guild: { id: g0, shardId: 0 },
+				isDestroyed: false,
+				isReconnecting: true,
+				connection: { state: { status: VoiceConnectionStatus.Disconnected } },
+				wakeReconnect() {
+					wake0++;
+				},
+			};
+			const q1 = {
+				guild: { id: g1, shardId: 1 },
+				isDestroyed: false,
+				isReconnecting: true,
+				connection: { state: { status: VoiceConnectionStatus.Disconnected } },
+				wakeReconnect() {
+					wake1++;
+				},
+			};
+			const musicQueues = new Map([[g0, q0], [g1, q1]]);
+			const client = {
+				initialAutoJoinComplete: true,
+				guilds: { cache: new Collection() },
+				musicQueues,
+				musicQueue: musicQueues,
+			};
+
+			await handleShardRecovered(client, 0, 'ShardResume');
+			expect(wake0).toBe(1);
+			expect(wake1).toBe(0);
+		});
+
+		test('re-joins autoVC guild after disconnect and respects manual stop flag', async () => {
+			const guildId = `g_rejoin_${Date.now()}`;
+			await saveConfig({
+				[guildId]: {
+					settings: { autoVC: true, autoPlay: false, vcId: 'vc_rejoin' },
+				},
+			});
+
+			const guild = createMockGuild(guildId, 'vc_rejoin', 0);
+			const sharedMap = new Map();
+			const client = {
+				initialAutoJoinComplete: true,
+				guilds: { cache: new Collection([[guildId, guild]]) },
+				musicQueues: sharedMap,
+				musicQueue: sharedMap,
+			};
+			guild.client = client;
+
+			try {
+				markGuildManuallyStopped(client, guildId);
+				await handleShardRecovered(client, 0, 'ShardResume');
+				expect(getVoiceConnection(guildId)).toBeUndefined();
+
+				clearGuildManuallyStopped(client, guildId);
+				await handleShardRecovered(client, 0, 'ShardResume');
+				const conn = getVoiceConnection(guildId);
+				expect(conn).toBeDefined();
+				expect(conn.joinConfig.channelId).toBe('vc_rejoin');
+			}
+			finally {
+				const conn = getVoiceConnection(guildId);
+				if (conn && conn.state.status !== VoiceConnectionStatus.Destroyed) {
+					conn.destroy();
+				}
+			}
+		});
+
+		test('preserves and restarts playlist queue when existing connection was destroyed', async () => {
+			const guildId = `g_preserve_${Date.now()}`;
+			const origAudioDir = process.env.AUDIO_DIR;
+			process.env.AUDIO_DIR = path.resolve(__dirname, '../audio');
+
+			await saveConfig({
+				[guildId]: {
+					settings: { autoVC: true, autoPlay: true, vcId: 'vc_preserve' },
+				},
+			});
+
+			const guild = createMockGuild(guildId, 'vc_preserve', 0);
+			const sharedMap = new Map();
+			const client = {
+				initialAutoJoinComplete: true,
+				guilds: { cache: new Collection([[guildId, guild]]) },
+				musicQueues: sharedMap,
+				musicQueue: sharedMap,
+			};
+			guild.client = client;
+
+			let oldDestroyed = false;
+			const oldQueue = {
+				guild,
+				isDestroyed: false,
+				songs: ['other.mp3', 'nani.mp3'],
+				index: 1,
+				isSingleTrack: false,
+				connection: { state: { status: VoiceConnectionStatus.Destroyed } },
+				destroy() {
+					oldDestroyed = true;
+					this.isDestroyed = true;
+					sharedMap.delete(guildId);
+				},
+			};
+			sharedMap.set(guildId, oldQueue);
+
+			const origPlay = GuildQueue.prototype.play;
+			GuildQueue.prototype.play = async function() {
+				return true;
+			};
+
+			try {
+				await handleShardRecovered(client, 0, 'ShardResume');
+				expect(oldDestroyed).toBe(true);
+
+				const newQueue = sharedMap.get(guildId);
+				expect(newQueue).toBeDefined();
+				expect(newQueue).not.toBe(oldQueue);
+				expect(newQueue.songs).toEqual(['other.mp3', 'nani.mp3']);
+				expect(newQueue.index).toBe(1);
+			}
+			finally {
+				GuildQueue.prototype.play = origPlay;
+				const newQueue = sharedMap.get(guildId);
+				if (newQueue && typeof newQueue.destroy === 'function' && !newQueue.isDestroyed) {
+					newQueue.destroy();
+				}
+				const conn = getVoiceConnection(guildId);
+				if (conn && conn.state.status !== VoiceConnectionStatus.Destroyed) {
+					conn.destroy();
+				}
+				if (origAudioDir === undefined) {
+					delete process.env.AUDIO_DIR;
+				}
+				else {
+					process.env.AUDIO_DIR = origAudioDir;
+				}
+			}
 		});
 	});
 });

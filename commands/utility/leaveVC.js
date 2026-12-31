@@ -1,6 +1,7 @@
 const { SlashCommandBuilder, MessageFlags, InteractionContextType } = require('discord.js');
 const { getVoiceConnection, VoiceConnectionStatus } = require('@discordjs/voice');
 const { checkModPermission } = require('../../utils/permissions');
+const { markGuildManuallyStopped } = require('../../utils/autoJoin');
 
 module.exports = {
 	data: new SlashCommandBuilder()
@@ -28,6 +29,8 @@ module.exports = {
 			interaction.client.musicQueue?.get(guildId);
 		const existingConnection = getVoiceConnection(guildId);
 		const channelId = queue?.voiceChannel?.id || existingConnection?.joinConfig?.channelId || null;
+
+		markGuildManuallyStopped(interaction.client, guildId);
 
 		if (queue) {
 			if (typeof queue.destroy === 'function') {

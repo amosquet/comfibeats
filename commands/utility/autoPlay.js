@@ -7,6 +7,7 @@ const { getConfig } = require('../../utils/configManager');
 const { captureException } = require('../../utils/sentry');
 const { checkModPermission } = require('../../utils/permissions');
 const { scanAudioFilesAsync } = require('../../utils/fileSearch');
+const { clearGuildManuallyStopped } = require('../../utils/autoJoin');
 const {
 	resolvePlaylistFile,
 	validateVoiceChannel,
@@ -113,6 +114,7 @@ module.exports = {
 			});
 		}
 
+		clearGuildManuallyStopped(interaction.client, guildId);
 		const shuffleEnabled = config[guildId]?.settings?.shuffle === true;
 		const started = await startMusicPlayback(interaction, channel, playlist, shuffleEnabled);
 

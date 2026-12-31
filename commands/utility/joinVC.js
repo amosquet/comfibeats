@@ -5,6 +5,7 @@ const { captureException } = require('../../utils/sentry');
 const { checkModPermission } = require('../../utils/permissions');
 const { validateVoiceChannel } = require('../../utils/validation');
 const { attachSafeVoiceListeners } = require('../../utils/voice');
+const { clearGuildManuallyStopped } = require('../../utils/autoJoin');
 
 module.exports = {
 	data: new SlashCommandBuilder()
@@ -63,6 +64,7 @@ module.exports = {
 		}
 
 		try {
+			clearGuildManuallyStopped(interaction.client, interaction.guild.id);
 			const connection = joinVoiceChannel({
 				channelId: vcCheck.channel.id,
 				guildId: interaction.guild.id,

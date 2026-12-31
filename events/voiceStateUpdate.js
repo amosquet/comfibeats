@@ -16,12 +16,21 @@ module.exports = {
 			// 1. Bot's own voice state changed
 			if (oldState.id === botId) {
 				if (oldState.channelId && !newState.channelId) {
-					console.log(
-						`[VoiceStateUpdate] Bot disconnected from VC in guild ${oldState.guild.name} (${guildId}). Cleaning up queue.`,
-					);
 					const queue =
 						client.musicQueues?.get(guildId) ||
 						client.musicQueue?.get(guildId);
+					if (queue && queue.isReconnecting) {
+						console.log(
+							`[VoiceStateUpdate] Bot voice state cleared while reconnecting in guild ${oldState.guild.name} (${guildId}). Deferring to reconnect handler.`,
+						);
+						if (typeof queue.wakeReconnect === 'function') {
+							queue.wakeReconnect();
+						}
+						return;
+					}
+					console.log(
+						`[VoiceStateUpdate] Bot disconnected from VC in guild ${oldState.guild.name} (${guildId}). Cleaning up queue.`,
+					);
 					if (queue) {
 						if (typeof queue.destroy === 'function') {
 							queue.destroy();

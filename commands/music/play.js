@@ -6,6 +6,7 @@ const { getAudioDir, findAudioFileAsync } = require('../../utils/fileSearch');
 const { sanitizeBackticks } = require('../../utils/validation');
 const { checkVoiceProximity } = require('../../utils/permissions');
 const { attachSafeVoiceListeners } = require('../../utils/voice');
+const { clearGuildManuallyStopped } = require('../../utils/autoJoin');
 const { GuildQueue } = require('../../structures/GuildQueue');
 
 module.exports = {
@@ -50,6 +51,7 @@ module.exports = {
 
 		try {
 			const guildId = interaction.guild.id;
+			clearGuildManuallyStopped(interaction.client, guildId);
 
 			// Always preserve the VoiceConnection across handoff so GuildQueue can reuse or move it without a disconnect/rejoin race
 			const existingQueue =

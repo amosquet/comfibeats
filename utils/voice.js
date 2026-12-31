@@ -1,6 +1,6 @@
 const { captureException } = require('./sentry');
 
-const attachedConnections = new WeakSet();
+const attachedErrorListeners = new WeakMap();
 
 /**
  * Idempotently attaches a safe 'error' listener to a standalone VoiceConnection
@@ -8,15 +8,30 @@ const attachedConnections = new WeakSet();
  */
 function attachSafeVoiceListeners(connection, guildId) {
 	if (!connection || typeof connection.on !== 'function') return connection;
-	if (attachedConnections.has(connection)) return connection;
+	if (attachedErrorListeners.has(connection)) return connection;
 
-	attachedConnections.add(connection);
-	connection.on('error', (error) => {
+	const listener = (error) => {
 		captureException(error);
 		console.error(`[VoiceConnection ${guildId}] Error:`, error?.message || error);
-	});
+	};
+
+	attachedErrorListeners.set(connection, listener);
+	connection.on('error', listener);
 
 	return connection;
 }
 
-module.exports = { attachSafeVoiceListeners };
+/**
+ * Detaches a previously attached safe 'error' listener from a VoiceConnection
+ * when a GuildQueue takes ownership of the connection.
+ */
+function detachSafeVoiceListeners(connection) {
+	if (!connection || typeof connection.off !== 'function') return;
+	const listener = attachedErrorListeners.get(connection);
+	if (!listener) return;
+
+	connection.off('error', listener);
+	attachedErrorListeners.delete(connection);
+}
+
+module.exports = { attachSafeVoiceListeners, detachSafeVoiceListeners };
